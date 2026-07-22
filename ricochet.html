@@ -1,0 +1,2165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RICOCHET — Phase 2</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #05070d; overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    cursor: crosshair;
+  }
+  #wrap { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; image-rendering: auto; box-shadow: 0 0 60px rgba(60,120,255,0.15); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<script>
+"use strict";
+
+/* ============================================================================
+ * RICOCHET — a bank-shot arcade shooter.  PHASE 2.
+ * Adds on top of Phase-1 physics:
+ *   - FOCUS slow-mo + aim-preview (reuses the SAME collision routine)
+ *   - ammo economy (fire depletes; catch to reload)
+ *   - catching your own bullet -> reclaim ammo + bank charge as score
+ *   - self-damage: over-charged bullets returning into you hurt/kill
+ * (No enemies / rooms / upgrades yet — that's Phase 3+.)
+ * ==========================================================================*/
+
+/* ============================================================================
+ * SECTION 1 — CONFIG.  Every tunable lives here.
+ * ==========================================================================*/
+const CONFIG = {
+
+  // -- Arena (fixed logical resolution; canvas letterbox-scales to fit) ------
+  arena: { w: 2400, h: 1350 },  // 50% bigger than before — lots of room to maneuver
+
+  // -- Player movement.  Snappy accel + light inertia. -----------------------
+  player: {
+    radius:    17,     // slightly larger so it reads on the bigger board
+    accel:     7600,   // bumped for the larger arena
+    maxSpeed:  540,    // "
+    friction:  11,
+    hp:        100,    // starting / max health
+    lives:     3,      // deaths you can take (replay the room) before it's game over
+    color:     '#37e0ff',
+  },
+
+  // -- Bullets ---------------------------------------------------------------
+  bullet: {
+    baseSpeed:       780,   // bumped for the larger arena
+    speedPerCharge:  80,
+    radius:          6,
+    radiusPerCharge: 1.5,
+    maxCharge:       5,
+    maxBounces:      7,
+    lifespan:        6.0,
+    fireCooldown:    0.14,
+    trailMax:        22,
+  },
+
+  // -- Continuous Collision Detection ----------------------------------------
+  ccd: {
+    maxIterations: 8,
+    epsilon:       0.6,
+  },
+
+  // -- ECONOMY: ammo + catching ----------------------------------------------
+  economy: {
+    startAmmo:          6,    // starting / max ammo pool (bumped so you reload less often)
+    catchRadius:        30,   // distance (px, from player center) that catches a bullet
+    catchArmMargin:     10,   // a bullet must exit the catch ring by THIS margin before it
+                              //   becomes catchable — keeps outbound shots from being caught
+                              //   on the way out, even when Wide Hands enlarges the ring.
+    catchSafeCharge:    2,    // bullets at/under this charge are CAUGHT (reload + score);
+                              //   above it they DAMAGE you instead (see selfDamage)
+    catchScorePerCharge:25,   // banked score = this * (charge + 1) on a catch
+    catchSlow:          0.15, // seconds of brief slow-mo on a satisfying catch
+    emptyRefill:        0.9,  // ANTI-SOFTLOCK: if ammo hits 0 AND no bullets are live,
+                              //   auto-restore the pool after this many seconds.
+    reloadTime:         3.0,  // manual reload (R): seconds to refill; can't fire during it
+  },
+
+  // -- SELF-DAMAGE: your own over-charged bullet returning into you -----------
+  selfDamage: {
+    base:    20,   // damage at (catchSafeCharge + 1)
+    step:    22,   // + damage per extra charge level above that
+    iFrames: 0.7,  // invulnerability seconds after being hit
+    hitStop: 0.08, // seconds of near-freeze on impact
+  },
+
+  // -- FOCUS (slow-mo aim). The balance lever — tune these first for feel. ----
+  focus: {
+    timeScale:     0.15,  // world slows toward this while Focus is held
+    easeRate:      9,     // how fast timeScale eases in/out (higher = snappier)
+    meterMax:      100,   // full Focus meter
+    drain:         28,    // meter drained per REAL second while held (lower = lasts longer)
+    regen:         26,    // meter regained per REAL second while regenerating
+    regenDelay:    0.6,   // REAL seconds after release before regen begins
+    reEngage:      0.35,  // fraction of meter required to re-engage after a full drain
+    previewBounces:3,     // bounces traced by the aim-preview line
+    previewMaxSegs:40,    // safety cap on preview segments
+  },
+
+  // -- COMBAT / ROOMS --------------------------------------------------------
+  combat: {
+    scorePerCharge:  6,    // + score per bullet charge level on a kill
+    roomClearDelay:  2.4,  // seconds the "ROOM CLEAR" banner shows before the next room
+    roomClearBonus:  50,   // clear bonus = this * room number
+    seekAccel:       520,   // how hard enemies accelerate toward you
+    contactIFrames:  0.8,  // player i-frames after taking contact damage
+    spawnGrace:      0.45, // seconds a freshly spawned enemy can't be hit / can't hurt you
+    bossEvery:       5,    // every Nth room is a boss room
+  },
+
+  // -- COMBO: chain kills before the timer runs out to raise the multiplier ---
+  combo: {
+    decay:   3.2,   // seconds since last kill before the combo resets
+    perKill: 0.25,  // multiplier gained per chained kill
+    max:     5.0,   // multiplier cap
+  },
+
+  // -- ENEMIES (per-type stats).  A bullet that HITS an enemy is consumed on
+  //    impact and its ammo is refunded immediately (so kills don't cost ammo).
+  //    Bullets that miss/bank are still reclaimed the slow way — by catching.
+  enemies: {
+    grunt:    { radius: 17, hp: 1, speed: 92,  color: '#ff6ec7', score: 10, contact: 10, sides: 4 },
+    armored:  { radius: 22, hp: 1, speed: 60,  color: '#b98cff', score: 22, contact: 14, sides: 6,
+                armorCharge: 2 },   // only takes damage from bullets at/above this charge
+    splitter: { radius: 21, hp: 1, speed: 104, color: '#ffd23a', score: 16, contact: 10, sides: 4,
+                splitInto: 2 },     // spawns this many minis on death
+    mini:     { radius: 11, hp: 1, speed: 150, color: '#ffe98a', score: 6,  contact: 6,  sides: 3 },
+    // Turret: stationary, fires straight (non-ricochet) shots you must dodge.
+    turret:   { radius: 21, hp: 1, speed: 0,   color: '#ff9040', score: 24, contact: 12, sides: 8,
+                fireEvery: 1.7, shotSpeed: 470, shotDmg: 12 },
+    // Deflector: reflects bullets that strike its FRONT arc (repositioning puzzle).
+    deflector:{ radius: 23, hp: 1, speed: 40,  color: '#54ffd0', score: 28, contact: 12, sides: 3,
+                arcDeg: 150 },
+    // Prism: indestructible obstacle — splits a passing bullet into two diverging ones.
+    prism:    { radius: 20, hp: 999, speed: 0, color: '#a6e9ff', score: 0,  contact: 0,  sides: 6,
+                spread: 0.34, maxSplits: 2 },
+    // Boss: big, tanky, fires radial bursts. Takes damage = bullet charge (so you must
+    //   bank for hot shots).  Enrages below enrageAt hp fraction (faster fire + spawns adds).
+    boss:     { radius: 66, hp: 36, speed: 44, color: '#ff4d6d', score: 500, contact: 22, sides: 7,
+                fireEvery: 2.2, burst: 14, shotSpeed: 360, enrageAt: 0.5, spawnEvery: 5.0 },
+  },
+  // straight shots fired by turrets
+  enemyBullet: { radius: 7, life: 4.0, color: '#ffb060' },
+  // "Recall" upgrade active ability
+  recall: { cooldown: 7.0, duration: 1.1, strength: 2600 },
+
+  // -- FX / juice ------------------------------------------------------------
+  fx: {
+    shakePerBounce: 1.0,   // dialed back — still some kick, less rattle
+    shakeMax:       16,
+    shakeDecay:     10,
+    sparkPerBounce: 10,
+    sparkPerFizzle: 16,
+    sparkPerCatch:  22,
+    sparkPerHit:    30,
+  },
+
+  // -- Palette ---------------------------------------------------------------
+  palette: {
+    bg:        '#080b12',
+    grid:      'rgba(60,90,150,0.06)',
+    wall:      '#3a4d80',
+    wallGlow:  '#5b8cff',
+    player:    '#37e0ff',
+    playerGlow:'#37e0ff',
+    danger:    '#ff3a5e',
+    catch:     '#5affa0',
+    focusTint: '#3a6cff',
+    chargeRamp: [
+      '#2f8fff', '#59c6ff', '#bfeaff', '#ffffff', '#ffdf7a', '#ffab24',
+    ],
+  },
+
+  audio: { musicOn: true, sfxOn: true, volume: 0.35, musicVolume: 0.42 },
+};
+
+/* ============================================================================
+ * SECTION 2 — CANVAS / SCALING
+ * ==========================================================================*/
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const AW = CONFIG.arena.w, AH = CONFIG.arena.h;
+let viewScale = 1, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  viewScale = Math.min(window.innerWidth / AW, window.innerHeight / AH);
+  canvas.style.width  = (AW * viewScale) + 'px';
+  canvas.style.height = (AH * viewScale) + 'px';
+  canvas.width  = Math.round(AW * viewScale * dpr);
+  canvas.height = Math.round(AH * viewScale * dpr);
+}
+window.addEventListener('resize', resize);
+
+/* ============================================================================
+ * SECTION 3 — MATH HELPERS
+ * ==========================================================================*/
+const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
+const lerp  = (a, b, t) => a + (b - a) * t;
+const len   = (x, y) => Math.hypot(x, y);
+
+function hexToRgb(h) {
+  h = h.replace('#','');
+  return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
+}
+const RAMP_RGB = CONFIG.palette.chargeRamp.map(hexToRgb);
+function chargeColor(charge) {
+  const f = clamp(charge / chargeCap(), 0, 1) * (RAMP_RGB.length - 1);
+  const i = Math.floor(f), t = f - i;
+  const a = RAMP_RGB[i], b = RAMP_RGB[Math.min(i + 1, RAMP_RGB.length - 1)];
+  return `rgb(${Math.round(lerp(a[0],b[0],t))},${Math.round(lerp(a[1],b[1],t))},${Math.round(lerp(a[2],b[2],t))})`;
+}
+
+/* Swept-point vs segment. Ray P=(px,py), displacement (dx,dy); wall A + edge e.
+ * Returns {t,u} (hit = P + t*d, t,u in [0,1]) or null.                        */
+function raySegHit(px, py, dx, dy, ax, ay, ex, ey) {
+  const denom = dx * ey - dy * ex;
+  if (Math.abs(denom) < 1e-9) return null;
+  const wx = ax - px, wy = ay - py;
+  const t = (wx * ey - wy * ex) / denom;
+  const u = (wx * dy - wy * dx) / denom;
+  if (t < 0 || t > 1 || u < 0 || u > 1) return null;
+  return { t, u };
+}
+/* Nearest wall hit along a displacement — SHARED by the real bullet AND the
+ * aim-preview, so the preview can never lie.                                  */
+function nearestHit(px, py, dx, dy) {
+  let bestT = Infinity, bestWall = null;
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    if (!w.active) continue;
+    const hit = raySegHit(px, py, dx, dy, w.ax, w.ay, w.ex, w.ey);
+    if (hit && hit.t < bestT) { bestT = hit.t; bestWall = w; }
+  }
+  return bestWall ? { t: bestT, wall: bestWall } : null;
+}
+/* Reflect a direction across a wall normal, forcing the normal to face the
+ * incoming velocity.  Returns new dir + the used normal.                      */
+function reflectDir(vx, vy, nx, ny) {
+  if (vx * nx + vy * ny > 0) { nx = -nx; ny = -ny; }
+  const vn = vx * nx + vy * ny;
+  return { vx: vx - 2 * vn * nx, vy: vy - 2 * vn * ny, nx, ny };
+}
+function closestOnSeg(px, py, ax, ay, bx, by) {
+  const ex = bx - ax, ey = by - ay;
+  const L2 = ex * ex + ey * ey || 1e-9;
+  const s = clamp(((px - ax) * ex + (py - ay) * ey) / L2, 0, 1);
+  return { x: ax + ex * s, y: ay + ey * s };
+}
+
+/* ============================================================================
+ * SECTION 4 — WALLS
+ * ==========================================================================*/
+let walls = [];
+// type: 'reflect' (default) | 'absorb' (kills the bullet) | 'break' (reflects, chips away)
+function makeWall(ax, ay, bx, by, type, hp) {
+  const ex = bx - ax, ey = by - ay;
+  const L = len(ex, ey) || 1e-9;
+  return { ax, ay, bx, by, ex, ey, nx: -ey / L, ny: ex / L,
+           type: type || 'reflect', hp: hp || 0, maxHp: hp || 0, active: true };
+}
+function boundary(m) {
+  return [
+    makeWall(m, m, AW - m, m),
+    makeWall(AW - m, m, AW - m, AH - m),
+    makeWall(AW - m, AH - m, m, AH - m),
+    makeWall(m, AH - m, m, m),
+  ];
+}
+// Hand-shaped rooms.  Each: build(X,Y)->interior walls, spawn(X,Y)->place enemies.
+// They cycle once exhausted, with extra enemies added for escalation.
+const ROOM_DEFS = [
+  { // 1 — intro: open, a couple of gentle diagonals, just grunts
+    build: (X, Y) => [
+      makeWall(X(0.22), Y(0.26), X(0.35), Y(0.40)),
+      makeWall(X(0.78), Y(0.26), X(0.65), Y(0.40)),
+      makeWall(X(0.42), Y(0.74), X(0.58), Y(0.74)),
+    ],
+    spawn: (X, Y) => {
+      spawnEnemyAt('grunt', X(0.30), Y(0.28)); spawnEnemyAt('grunt', X(0.70), Y(0.28));
+      spawnEnemyAt('grunt', X(0.50), Y(0.20)); spawnEnemyAt('grunt', X(0.50), Y(0.62));
+    },
+  },
+  { // 2 — armored + cover to bank off
+    build: (X, Y) => [
+      makeWall(X(0.30), Y(0.30), X(0.30), Y(0.55)),
+      makeWall(X(0.70), Y(0.30), X(0.70), Y(0.55)),
+      makeWall(X(0.40), Y(0.70), X(0.60), Y(0.58)),
+    ],
+    spawn: (X, Y) => {
+      spawnEnemyAt('armored', X(0.30), Y(0.24)); spawnEnemyAt('armored', X(0.70), Y(0.24));
+      spawnEnemyAt('grunt', X(0.20), Y(0.55)); spawnEnemyAt('grunt', X(0.80), Y(0.55));
+      spawnEnemyAt('grunt', X(0.50), Y(0.30));
+    },
+  },
+  { // 3 — splitters + a central prism to split shots through
+    build: (X, Y) => [
+      makeWall(X(0.32), Y(0.34), X(0.46), Y(0.48)),
+      makeWall(X(0.68), Y(0.34), X(0.54), Y(0.48)),
+      makeWall(X(0.32), Y(0.66), X(0.46), Y(0.52)),
+      makeWall(X(0.68), Y(0.66), X(0.54), Y(0.52)),
+    ],
+    spawn: (X, Y) => {
+      spawnEnemyAt('prism', X(0.50), Y(0.50));
+      spawnEnemyAt('splitter', X(0.28), Y(0.30)); spawnEnemyAt('splitter', X(0.72), Y(0.30));
+      spawnEnemyAt('grunt', X(0.30), Y(0.72)); spawnEnemyAt('grunt', X(0.70), Y(0.72));
+    },
+  },
+  { // 4 — turrets behind pillars: dodge straight fire, use cover
+    build: (X, Y) => [
+      makeWall(X(0.40), Y(0.20), X(0.40), Y(0.42)),
+      makeWall(X(0.60), Y(0.20), X(0.60), Y(0.42)),
+      makeWall(X(0.40), Y(0.58), X(0.40), Y(0.80)),
+      makeWall(X(0.60), Y(0.58), X(0.60), Y(0.80)),
+    ],
+    spawn: (X, Y) => {
+      spawnEnemyAt('turret', X(0.18), Y(0.22)); spawnEnemyAt('turret', X(0.82), Y(0.22));
+      spawnEnemyAt('grunt', X(0.50), Y(0.24)); spawnEnemyAt('grunt', X(0.30), Y(0.70));
+      spawnEnemyAt('grunt', X(0.70), Y(0.70));
+    },
+  },
+  { // 5 — deflectors + breakable/absorptive surfaces
+    build: (X, Y) => [
+      makeWall(X(0.50), Y(0.14), X(0.50), Y(0.40), 'break', 4),   // breakable central column
+      makeWall(X(0.50), Y(0.60), X(0.50), Y(0.86), 'break', 4),
+      makeWall(X(0.18), Y(0.50), X(0.34), Y(0.50), 'absorb'),     // absorptive traps (bullet-eaters)
+      makeWall(X(0.66), Y(0.50), X(0.82), Y(0.50), 'absorb'),
+    ],
+    spawn: (X, Y) => {
+      spawnEnemyAt('deflector', X(0.30), Y(0.28)); spawnEnemyAt('deflector', X(0.70), Y(0.28));
+      spawnEnemyAt('armored', X(0.30), Y(0.72)); spawnEnemyAt('armored', X(0.70), Y(0.72));
+    },
+  },
+];
+function buildRoom(n) {
+  const m = 28, X = f => AW * f, Y = f => AH * f;
+  walls = boundary(m);
+  for (const e of enemies) e.active = false;
+  for (const eb of enemyBullets) eb.active = false;
+
+  if (n % CONFIG.combat.bossEvery === 0) {   // BOSS ROOM
+    // a couple of angled banks to help you land charged shots on the boss
+    walls.push(makeWall(X(0.16), Y(0.30), X(0.30), Y(0.44)));
+    walls.push(makeWall(X(0.84), Y(0.30), X(0.70), Y(0.44)));
+    const boss = spawnEnemyAt('boss', X(0.5), Y(0.22));
+    if (boss) boss.spawn = 1.0;               // dramatic entrance grace
+    return;
+  }
+
+  const def = ROOM_DEFS[(n - 1) % ROOM_DEFS.length];
+  def.build(X, Y).forEach(w => walls.push(w));
+  def.spawn(X, Y);
+  // escalation once the hand-made set has been cycled through
+  const cycles = Math.floor((n - 1) / ROOM_DEFS.length);
+  for (let i = 0; i < cycles * 2; i++) spawnEnemy('grunt');
+  for (let i = 0; i < cycles; i++)     spawnEnemy('armored');
+  if (cycles >= 2) spawnEnemy('splitter');
+}
+function getBoss() { for (const e of enemies) if (e.active && e.type === 'boss') return e; return null; }
+
+/* ============================================================================
+ * SECTION 5 — ENTITIES (player + pools)
+ * ==========================================================================*/
+const player = {
+  x: AW * 0.5, y: AH * 0.72, vx: 0, vy: 0, aim: 0,
+  hp: CONFIG.player.hp, invuln: 0, flash: 0,
+};
+
+// ammo / score / focus state -------------------------------------------------
+let ammo = CONFIG.economy.startAmmo;
+let score = 0;
+const focus = { meter: CONFIG.focus.meterMax, active: false, depleted: false, regenTimer: 0 };
+let timeScale = 1, focusVis = 0;      // focusVis: eased 0..1 for visual/audio grading
+let catchSlowTimer = 0, hitStopTimer = 0;
+let emptyTimer = 0;                    // anti-softlock: time spent with 0 ammo & no bullets
+let reloadTimer = 0;                   // manual reload (R): >0 while reloading, can't fire
+
+// -- run / room / game-state -------------------------------------------------
+let gameState = 'title';              // 'title' | 'playing' | 'roomclear' | 'upgrade' | 'gameover'
+let room = 1;
+let roomClearTimer = 0;
+let highScore = 0;                     // persists for the session only (in memory)
+let combo = 0, comboTimer = 0;        // chain-kill combo + its decay clock
+let titleTime = 0;                     // for title-screen animation
+let animT = 0;                         // free-running clock for UI/fx animation
+let lives = 3;                         // remaining lives (death replays the room)
+
+// -- upgrades (modify the verb) — state + live-derived accessors -------------
+const up = {
+  maxAmmoBonus: 0, pierce: 0, catchRadiusBonus: 0, startCharge: 0, chargeCapBonus: 0,
+  focusMeterBonus: 0, focusDrainMult: 1, previewBonus: 0, recall: false, recallCd: 0,
+};
+const takenOnce = {};                  // one-time upgrades already picked
+let offer = [];                        // the 3 upgrade cards currently offered
+let recallTimer = 0;                   // >0 while Recall is actively curving bullets
+function maxAmmo()     { return CONFIG.economy.startAmmo + up.maxAmmoBonus; }
+function catchR()      { return CONFIG.economy.catchRadius + up.catchRadiusBonus; }
+function chargeCap()   { return CONFIG.bullet.maxCharge + up.chargeCapBonus; }
+function focusMax()    { return CONFIG.focus.meterMax + up.focusMeterBonus; }
+function previewCount(){ return CONFIG.focus.previewBounces + up.previewBonus; }
+function comboMult()   { return Math.min(CONFIG.combo.max, 1 + combo * CONFIG.combo.perKill); }
+
+// Bullet pool ---------------------------------------------------------------
+const bullets = [];
+for (let i = 0; i < 80; i++)
+  bullets.push({ active:false, x:0,y:0,vx:0,vy:0, charge:0, bounces:0, age:0, armed:false,
+                 trail:[], hitIds:[], splits:0, pierceLeft:0 });
+function spawnBullet(x, y, dirX, dirY) {
+  const b = bullets.find(o => !o.active);
+  if (!b) return null;
+  b.active = true; b.x = x; b.y = y; b.bounces = 0; b.age = 0; b.armed = false;
+  b.charge = up.startCharge; b.splits = 0; b.pierceLeft = up.pierce;
+  b.vx = dirX * CONFIG.bullet.baseSpeed; b.vy = dirY * CONFIG.bullet.baseSpeed;
+  b.trail.length = 0; b.hitIds.length = 0;
+  return b;
+}
+// spawn a bullet with an explicit velocity + charge (prism splits, etc.)
+function spawnBulletVel(x, y, vx, vy, charge) {
+  const b = bullets.find(o => !o.active);
+  if (!b) return null;
+  b.active = true; b.x = x; b.y = y; b.vx = vx; b.vy = vy; b.charge = charge;
+  b.bounces = 0; b.age = 0; b.armed = true; b.splits = 0; b.pierceLeft = up.pierce;
+  b.trail.length = 0; b.hitIds.length = 0;
+  return b;
+}
+
+// Enemy pool ----------------------------------------------------------------
+const enemies = [];
+for (let i = 0; i < 96; i++)
+  enemies.push({ active:false, type:'grunt', x:0,y:0,vx:0,vy:0, hp:1, maxHp:1, radius:16, id:0, rot:0,
+                 spawn:0, face:0, ft:0, t2:0 });
+let enemyIdSeq = 0;
+// prisms are obstacles, not targets — they don't count toward clearing a room
+function countAlive() { let n = 0; for (const e of enemies) if (e.active && e.type !== 'prism') n++; return n; }
+
+// place an enemy at an exact spot (used by hand-built rooms)
+function spawnEnemyAt(type, x, y) {
+  const e = enemies.find(o => !o.active);
+  if (!e) return null;
+  const t = CONFIG.enemies[type];
+  e.active = true; e.type = type; e.x = x; e.y = y; e.vx = 0; e.vy = 0;
+  e.hp = t.hp; e.maxHp = t.hp; e.radius = t.radius; e.id = ++enemyIdSeq; e.rot = Math.random() * 6.28;
+  e.spawn = CONFIG.combat.spawnGrace; e.ft = t.fireEvery ? t.fireEvery * (0.4 + Math.random() * 0.6) : 0;
+  e.t2 = t.spawnEvery || 0;
+  e.face = Math.atan2(player.y - y, player.x - x);
+  return e;
+}
+// place an enemy at a random valid spot (away from player, clear of walls)
+function spawnEnemy(type) {
+  const t = CONFIG.enemies[type];
+  let x = AW * 0.5, y = AH * 0.2, ok = false, tries = 0;
+  while (!ok && tries < 80) {
+    tries++;
+    x = 80 + Math.random() * (AW - 160);
+    y = 80 + Math.random() * (AH - 160);
+    if (len(x - player.x, y - player.y) < 500) continue;
+    ok = true;
+    for (const w of walls) {
+      const c = closestOnSeg(x, y, w.ax, w.ay, w.bx, w.by);
+      if (len(x - c.x, y - c.y) < t.radius + 34) { ok = false; break; }
+    }
+  }
+  return spawnEnemyAt(type, x, y);
+}
+// split-spawn a mini at a location with an outward velocity
+function spawnMiniAt(x, y, ang) {
+  const e = spawnEnemyAt('mini', x, y);
+  if (!e) return;
+  e.vx = Math.cos(ang) * 170; e.vy = Math.sin(ang) * 170;
+  e.spawn = CONFIG.combat.spawnGrace * 0.5;
+}
+
+// Enemy-bullet pool (turret shots — straight, no ricochet) -------------------
+const enemyBullets = [];
+for (let i = 0; i < 128; i++)
+  enemyBullets.push({ active:false, x:0,y:0,vx:0,vy:0, life:0 });
+function fireEnemyBullet(x, y, ang, spd) {
+  const eb = enemyBullets.find(o => !o.active);
+  if (!eb) return;
+  eb.active = true; eb.x = x; eb.y = y;
+  eb.vx = Math.cos(ang) * spd; eb.vy = Math.sin(ang) * spd;
+  eb.life = CONFIG.enemyBullet.life;
+}
+
+// Particle pool -------------------------------------------------------------
+const parts = [];
+for (let i = 0; i < 500; i++)
+  parts.push({ active:false, x:0,y:0,vx:0,vy:0, life:0, maxLife:1, size:2, color:'#fff' });
+function spawnParticle(x, y, vx, vy, life, size, color) {
+  const p = parts.find(o => !o.active);
+  if (!p) return;
+  p.active = true; p.x = x; p.y = y; p.vx = vx; p.vy = vy;
+  p.life = life; p.maxLife = life; p.size = size; p.color = color;
+}
+function burst(x, y, count, speed, life, size, color) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = speed * (0.4 + Math.random() * 0.6);
+    spawnParticle(x, y, Math.cos(a)*s, Math.sin(a)*s, life*(0.6+Math.random()*0.4), size, color);
+  }
+}
+
+// Floating text pool (score popups) -----------------------------------------
+const texts = [];
+for (let i = 0; i < 32; i++) texts.push({ active:false, x:0,y:0, vy:0, life:0, maxLife:1, str:'', color:'#fff', size:18 });
+function floatText(x, y, str, color, size) {
+  const t = texts.find(o => !o.active);
+  if (!t) return;
+  t.active = true; t.x = x; t.y = y; t.vy = -34; t.life = 0.9; t.maxLife = 0.9;
+  t.str = str; t.color = color; t.size = size || 18;
+}
+
+/* ============================================================================
+ * SECTION 6 — SCREEN SHAKE
+ * ==========================================================================*/
+let shake = 0;
+function addShake(v) { shake = Math.min(CONFIG.fx.shakeMax, shake + v); }
+
+/* ============================================================================
+ * SECTION 7 — AUDIO (Web Audio, synthesized; master low-pass for Focus)
+ * ==========================================================================*/
+let actx = null, masterGain = null, lowpass = null, sfxGain = null;
+let musicGain = null, noiseBuf = null, musicTimer = null, musicStep = 0, musicNextTime = 0;
+let metalDist = null, etherDelay = null;   // per-style effect buses (built in startMusic)
+function audioInit() {
+  if (!actx) {
+    try {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      masterGain = actx.createGain(); masterGain.gain.value = 1;
+      // separate SFX and music buses so each can be muted independently;
+      // both pass through the master lowpass so Focus muffles everything.
+      sfxGain = actx.createGain(); sfxGain.gain.value = CONFIG.audio.sfxOn ? 1 : 0;
+      const comp = actx.createDynamicsCompressor();
+      lowpass = actx.createBiquadFilter(); lowpass.type = 'lowpass'; lowpass.frequency.value = 20000;
+      sfxGain.connect(masterGain);
+      masterGain.connect(comp); comp.connect(lowpass); lowpass.connect(actx.destination);
+      startMusic();
+    } catch(e) {}
+  }
+  if (actx && actx.state === 'suspended') actx.resume();
+}
+
+/* ---- Background music: a full synthesized "Wily stage"-style theme -------
+ * A-minor, ~76s.  Three written sections (A verse, B, C bridge) arranged
+ * A-A-B-A-C-A so it develops instead of looping a single riff.  Channels:
+ * fast 16th arpeggio (pulse) + lead (pulse) + heavy bass (square doubled by a
+ * sub-octave triangle) + noise drums.  Scheduled ahead of the audio clock for
+ * steady tempo; routed through masterGain so mute silences it and Focus
+ * low-passes it.  A separate faster/heavier BOSS_SONG swaps in for boss rooms.
+ * Everything below is plain note data — edit freely.                        */
+const CHORD_TONES = {   // triads used for the 16th arpeggio
+  Am:[57,60,64], F:[53,57,60], G:[55,59,62], E:[52,56,59],
+  C:[60,64,67], Em:[52,55,59], Dm:[50,53,57],
+  D:[62,66,69], A:[57,61,64], Bb:[58,62,65], Gm:[55,58,62],   // added for the other themes
+};
+const CHORD_ROOT = { Am:45, F:41, G:43, E:40, C:48, Em:40, Dm:38,
+                     D:38, A:45, Bb:46, Gm:43 };               // bass root (low)
+// per section: 8 chords (one per bar) + a 128-step (8 bar) lead grid, 0 = rest
+// spot: per-bar "spotlight" — 'L' = lead gets a syncopated bar, 'S' = snare gets a
+// fill this bar, '.' = everyone plays it straight.  L and S never share a bar, so the
+// melody's busy moments and the drum's busy moments don't collide.
+const SECTIONS = {
+  A: {
+    chords: ['Am','Am','F','G','Am','Am','E','E'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      69,0,72,0, 76,0,72,0, 69,0,71,0, 72,0,0,0,   // straight
+      72,0,71,0, 69,0,67,0, 69,0,71,0, 72,0,0,0,   // straight
+      0,0,77,0, 0,76,0,72, 0,0,69,0, 72,0,0,0,     // L (syncopated)
+      79,0,77,0, 74,0,71,0, 74,0,71,0, 67,0,0,0,   // straight
+      76,0,72,0, 69,0,72,0, 76,0,79,0, 81,0,0,0,   // straight (snare fill bar)
+      81,0,79,0, 76,0,72,0, 71,0,69,0, 71,0,72,0,  // straight
+      0,80,0,0, 76,0,0,71, 0,68,0,71, 0,0,76,0,    // L (syncopated)
+      76,0,71,0, 68,0,64,0, 68,0,71,0, 64,0,0,0,   // straight (snare fill bar)
+    ],
+  },
+  B: {
+    chords: ['C','G','Am','Em','F','C','Dm','E'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      72,0,76,0, 79,0,76,0, 72,0,67,0, 72,0,0,0,
+      74,0,71,0, 67,0,71,0, 74,0,79,0, 74,0,0,0,
+      0,69,0,72, 0,0,76,0, 72,0,0,69, 0,64,0,0,    // L
+      71,0,67,0, 64,0,67,0, 71,0,74,0, 71,0,0,0,
+      72,0,69,0, 65,0,69,0, 72,0,77,0, 72,0,0,0,   // (snare fill bar)
+      76,0,72,0, 67,0,72,0, 76,0,79,0, 76,0,0,0,
+      74,0,0,69, 0,65,0,69, 0,0,74,0, 77,0,74,0,   // L
+      76,0,71,0, 68,0,71,0, 76,0,80,0, 76,0,0,0,   // (snare fill bar)
+    ],
+  },
+  C: {
+    chords: ['F','G','Am','Am','Dm','E','Am','E'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      65,0,69,0, 72,0,77,0, 72,0,69,0, 65,0,0,0,
+      67,0,71,0, 74,0,79,0, 74,0,71,0, 67,0,0,0,
+      69,0,0,72, 0,76,0,0, 81,0,0,76, 0,72,0,69,   // L
+      81,0,79,0, 76,0,72,0, 76,0,79,0, 81,0,0,0,
+      69,0,74,0, 77,0,74,0, 69,0,65,0, 69,0,0,0,   // (snare fill bar)
+      68,0,71,0, 76,0,71,0, 68,0,64,0, 68,0,0,0,
+      69,0,72,0, 76,0,72,0, 69,0,72,76, 0,79,0,81, // L
+      80,0,76,0, 71,0,68,0, 64,0,0,0, 0,0,0,0,     // (snare fill bar)
+    ],
+  },
+};
+const ORDER = ['A','A','B','A','C','A'];   // main arrangement
+
+// === MAIN SONG 2 — dark E-minor THRASH (Em–VI–VII), aggressive, 184 BPM =======
+const SECTIONS2 = {
+  A: {
+    chords: ['Em','C','D','Em','Em','C','D','Em'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      76,0,79,0, 83,0,79,0, 76,0,74,0, 71,0,0,0,
+      72,0,76,0, 79,0,76,0, 72,0,71,0, 67,0,0,0,
+      74,0,79,0, 81,0,79,0, 74,0,72,0, 69,0,0,0,
+      83,0,79,0, 76,0,71,0, 76,0,79,0, 83,0,0,0,
+      64,0,67,0, 71,0,67,0, 64,0,62,0, 59,0,0,0,
+      72,0,71,0, 67,0,64,0, 67,0,71,0, 72,0,0,0,
+      74,0,72,0, 69,0,72,0, 74,0,76,0, 74,0,0,0,
+      79,0,76,0, 71,0,67,0, 71,0,76,0, 79,0,0,0,
+    ],
+  },
+  B: {
+    chords: ['Am','Em','C','D','Am','Em','D','Em'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      69,0,72,0, 76,0,72,0, 69,0,67,0, 64,0,0,0,
+      71,0,76,0, 79,0,76,0, 71,0,67,0, 64,0,0,0,
+      72,0,76,0, 79,0,76,0, 72,0,71,0, 67,0,0,0,
+      74,0,79,0, 81,0,79,0, 74,0,72,0, 69,0,0,0,
+      81,0,76,0, 72,0,76,0, 81,0,79,0, 76,0,0,0,
+      76,0,79,0, 83,0,79,0, 76,0,74,0, 71,0,0,0,
+      74,0,72,0, 69,0,72,0, 74,0,76,0, 74,0,0,0,
+      83,0,79,0, 76,0,71,0, 67,0,71,0, 76,0,0,0,
+    ],
+  },
+};
+const ORDER2 = ['A','A','B','A'];
+
+// === MAIN SONG 3 — haunting A-minor ETHEREAL (i–VI–iv–v), dark & slow, 96 BPM ==
+const SECTIONS3 = {
+  A: {
+    chords: ['Am','F','Dm','Em','Am','F','Em','Am'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      69,0,72,0, 76,0,72,0, 69,0,67,0, 64,0,0,0,
+      65,0,69,0, 72,0,69,0, 65,0,64,0, 60,0,0,0,
+      62,0,65,0, 69,0,65,0, 62,0,60,0, 57,0,0,0,
+      64,0,67,0, 71,0,67,0, 64,0,62,0, 59,0,0,0,
+      76,0,72,0, 69,0,72,0, 76,0,79,0, 81,0,0,0,
+      77,0,72,0, 69,0,72,0, 77,0,76,0, 72,0,0,0,
+      0,71,0,0, 67,0,0,64, 0,62,0,64, 0,0,67,0,
+      69,0,67,0, 64,0,60,0, 64,0,67,0, 69,0,0,0,
+    ],
+  },
+  B: {
+    chords: ['Dm','Am','Em','Am','F','Dm','Em','Am'],
+    spot:   ['.', '.', 'L', '.', 'S', '.', 'L', 'S'],
+    lead: [
+      74,0,69,0, 65,0,69,0, 74,0,72,0, 69,0,0,0,
+      72,0,69,0, 64,0,69,0, 72,0,76,0, 72,0,0,0,
+      0,71,0,0, 76,0,0,71, 0,67,0,64, 0,0,67,0,
+      69,0,72,0, 76,0,72,0, 69,0,67,0, 64,0,0,0,
+      65,0,69,0, 72,0,69,0, 65,0,64,0, 60,0,0,0,
+      62,0,65,0, 69,0,74,0, 69,0,65,0, 62,0,0,0,
+      0,64,0,67, 0,0,71,0, 67,0,0,64, 0,62,0,0,
+      69,0,67,0, 64,0,60,0, 57,0,60,0, 64,0,0,0,
+    ],
+  },
+};
+const ORDER3 = ['A','A','B','A'];
+
+// === BOSS theme — D-minor "epic villain" (Dm–Bb–A), aggressive & fast, 176 BPM
+const BOSS_SECTIONS = {
+  A: {
+    chords: ['Dm','Dm','Bb','A','Dm','Dm','A','A'],
+    spot:   ['S', 'S', '.', 'S', 'S', 'S', 'L', 'S'],
+    lead: [
+      74,0,77,0, 81,0,77,0, 74,0,69,0, 74,0,77,0,
+      81,0,77,0, 74,0,69,0, 74,0,77,0, 81,0,0,0,
+      82,0,77,0, 74,0,70,0, 74,0,77,0, 82,0,0,0,
+      76,0,73,0, 69,0,73,0, 76,0,81,0, 85,0,0,0,
+      74,0,77,0, 81,0,77,0, 74,0,69,0, 74,0,77,0,
+      77,0,74,0, 69,0,65,0, 69,0,74,0, 77,0,0,0,
+      0,76,0,0, 73,0,0,69, 0,73,0,76, 0,0,81,0,
+      85,0,81,0, 76,0,73,0, 76,0,81,0, 85,0,0,0,
+    ],
+  },
+  B: {
+    chords: ['Gm','Gm','A','A','Dm','Bb','A','A'],
+    spot:   ['S', 'S', '.', 'S', 'S', 'S', 'L', 'S'],
+    lead: [
+      79,0,82,0, 86,0,82,0, 79,0,74,0, 79,0,0,0,
+      82,0,79,0, 74,0,70,0, 74,0,79,0, 82,0,0,0,
+      81,0,85,0, 88,0,85,0, 81,0,76,0, 81,0,0,0,
+      85,0,81,0, 76,0,73,0, 76,0,81,0, 85,0,0,0,
+      86,0,81,0, 77,0,74,0, 77,0,81,0, 86,0,0,0,
+      82,0,77,0, 74,0,70,0, 74,0,77,0, 82,0,0,0,
+      0,85,0,0, 81,0,0,76, 0,73,0,76, 0,0,81,0,
+      88,0,85,0, 81,0,76,0, 73,0,76,0, 81,0,0,0,
+    ],
+  },
+};
+const BOSS_ORDER = ['A','B','A','B'];
+
+// build a playable song object from named sections + an arrangement
+function buildSong(sections, order, bpm, heavy, style) {
+  const s = { steps: 0, chords: [], roots: [], lead: [], spot: [], bpm: bpm, heavy: heavy, style: style || 'chip' };
+  for (const name of order) {
+    const sec = sections[name];
+    for (let bar = 0; bar < sec.chords.length; bar++) {
+      s.chords.push(CHORD_TONES[sec.chords[bar]]);
+      s.roots.push(CHORD_ROOT[sec.chords[bar]]);
+      s.spot.push(sec.spot[bar]);
+    }
+    for (const v of sec.lead) s.lead.push(v);
+  }
+  s.steps = s.lead.length;   // bars * 16
+  return s;
+}
+// three distinct main themes — different GENRES, not just keys
+const MAIN_SONGS = [
+  buildSong(SECTIONS,  ORDER,  158, false, 'chip'),    // 1: chiptune, dark A-minor Wily-style
+  buildSong(SECTIONS2, ORDER2, 184, false, 'metal'),   // 2: THRASH METAL, E-minor, fast
+  buildSong(SECTIONS3, ORDER3,  96, false, 'ether'),   // 3: ETHEREAL ambient, slow & dreamy
+];
+const BOSS_SONG = buildSong(BOSS_SECTIONS, BOSS_ORDER, 176, true, 'chip');
+
+function midiFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+function playTone(freq, time, dur, type, gain) { playToneTo(musicGain, freq, time, dur, type, gain, 0.008); }
+// generic voice into any destination node, with a settable attack (for pads/bells)
+function playToneTo(dest, freq, time, dur, type, gain, attack) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, time);
+  g.gain.exponentialRampToValueAtTime(gain, time + (attack || 0.008));
+  g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+  o.connect(g).connect(dest);
+  o.start(time); o.stop(time + dur + 0.02);
+}
+function makeDistCurve(k) {   // waveshaper curve for the metal guitar
+  const n = 256, c = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1; c[i] = (3 + k) * x * 20 * Math.PI / 180 / (Math.PI + k * Math.abs(x)); }
+  return c;
+}
+function softThump(time) {   // gentle heartbeat kick for the ethereal theme
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(115, time); o.frequency.exponentialRampToValueAtTime(52, time + 0.16);
+  g.gain.setValueAtTime(0.16, time); g.gain.exponentialRampToValueAtTime(0.001, time + 0.26);
+  o.connect(g).connect(musicGain); o.start(time); o.stop(time + 0.28);
+}
+// heavy bass: square for bite + a sub-octave triangle for weight
+function playBass(m, time) {
+  const dur = 0.20;
+  playTone(midiFreq(m), time, dur, 'square', 0.17);
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'triangle'; o.frequency.value = midiFreq(m - 12);
+  g.gain.setValueAtTime(0.0001, time);
+  g.gain.exponentialRampToValueAtTime(0.30, time + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+  o.connect(g).connect(musicGain); o.start(time); o.stop(time + dur + 0.02);
+}
+function getNoise() {
+  if (!noiseBuf) {
+    noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.25, actx.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  return noiseBuf;
+}
+function drumNoise(time, dur, gain, hp) {
+  const s = actx.createBufferSource(); s.buffer = getNoise();
+  const f = actx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+  const g = actx.createGain(); g.gain.setValueAtTime(gain, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+  s.connect(f).connect(g).connect(musicGain); s.start(time); s.stop(time + dur + 0.02);
+}
+function drumKick(time) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(170, time); o.frequency.exponentialRampToValueAtTime(46, time + 0.11);
+  g.gain.setValueAtTime(0.6, time); g.gain.exponentialRampToValueAtTime(0.001, time + 0.15);
+  o.connect(g).connect(musicGain); o.start(time); o.stop(time + 0.17);
+}
+// steady driving bass: on-beat eighths with octave/fifth movement (offset per eighth)
+const BASS_WALK = [0, 0, 12, 0, 0, 12, 0, 7];
+// snare fill steps used only on 'S' bars (adds the drum's syncopated moment)
+const SNARE_FILL = [4, 7, 12, 14, 15];
+function scheduleMusicStep(time, rawStep, song) {
+  if (!CONFIG.audio.musicOn) return;   // muted — keep the clock, skip the notes
+  const stepDur = 60 / song.bpm / 4;
+  const step = ((rawStep % song.steps) + song.steps) % song.steps;
+  const bar = Math.floor(step / 16), inBar = step % 16;
+  if (song.style === 'metal') scheduleMetal(time, step, bar, inBar, stepDur, song);
+  else if (song.style === 'ether') scheduleEther(time, step, bar, inBar, stepDur, song);
+  else scheduleChip(time, step, bar, inBar, stepDur, song);
+}
+// --- CHIPTUNE (theme 1 + boss): pulse arp/lead, walking bass, snappy drums ---
+function scheduleChip(time, step, bar, inBar, stepDur, song) {
+  const chord = song.chords[bar], spot = song.spot[bar];
+  playTone(midiFreq(chord[inBar % 3] + 12), time, 0.09, 'square', 0.04);           // arp
+  if (inBar % 2 === 0) playBass(song.roots[bar] + BASS_WALK[inBar / 2], time);      // bass
+  const ln = song.lead[step];
+  if (ln) { let d = 1; while (d < 8 && !song.lead[(step + d) % song.steps]) d++;
+    playTone(midiFreq(ln), time, Math.min(d, 6) * stepDur * 0.92, 'square', 0.13); }
+  if (song.heavy ? (inBar % 4 === 0) : (inBar === 0 || inBar === 8)) drumKick(time);
+  if (spot === 'S') { if (SNARE_FILL.indexOf(inBar) !== -1) drumNoise(time, 0.12, inBar % 4 ? 0.14 : 0.22, 1800); }
+  else if (inBar === 4 || inBar === 12) drumNoise(time, 0.14, 0.22, 1800);
+  if (song.heavy ? true : (inBar % 2 === 0)) drumNoise(time, 0.028, (inBar % 4 === 0) ? 0.05 : 0.032, 7000);
+}
+// --- THRASH METAL (theme 2): distorted saw power-chord gallops + double-kick ---
+const GALLOP = [1,0,1,1, 1,0,1,1, 1,0,1,1, 1,0,1,1];   // eighth + two sixteenths, per beat
+function scheduleMetal(time, step, bar, inBar, stepDur, song) {
+  const root = song.roots[bar];
+  if (GALLOP[inBar]) {   // palm-muted power chord (root + fifth + low octave), short + gritty
+    playToneTo(metalDist, midiFreq(root),      time, 0.07, 'sawtooth', 0.22);
+    playToneTo(metalDist, midiFreq(root + 7),  time, 0.07, 'sawtooth', 0.16);
+    playToneTo(metalDist, midiFreq(root - 12), time, 0.09, 'sawtooth', 0.16);
+  }
+  if (inBar % 2 === 0) drumKick(time);   // straight eighth-note double-bass under the gallop
+  const ln = song.lead[step];   // screaming lead guitar (sustained, distorted)
+  if (ln) { let d = 1; while (d < 8 && !song.lead[(step + d) % song.steps]) d++;
+    playToneTo(metalDist, midiFreq(ln), time, Math.min(d, 6) * stepDur * 0.9, 'sawtooth', 0.15); }
+  if (inBar === 4 || inBar === 12) drumNoise(time, 0.16, 0.30, 1400);   // cracking snare (2 & 4)
+  if (inBar === 0) drumNoise(time, 0.45, 0.14, 3500);                   // crash on the bar
+  drumNoise(time, 0.02, 0.03, 9000);                                    // ride ticks on every 16th
+}
+// --- ETHEREAL (theme 3): soft sine pads, echoing bells, slow, spacious --------
+function scheduleEther(time, step, bar, inBar, stepDur, song) {
+  const chord = song.chords[bar];
+  if (inBar % 8 === 0) {   // slow-attack chord pad, held for half a bar
+    for (const c of chord) {
+      playToneTo(musicGain, midiFreq(c),      time, 8 * stepDur, 'sine',     0.045, 0.35);
+      playToneTo(musicGain, midiFreq(c + 12), time, 8 * stepDur, 'triangle', 0.020, 0.5);
+    }
+  }
+  if (inBar === 0) playToneTo(musicGain, midiFreq(song.roots[bar] - 12), time, 16 * stepDur, 'triangle', 0.10, 0.3); // sub bass
+  const ln = song.lead[step];
+  if (ln) {   // bell melody — dry + a fed-back echo for space
+    playToneTo(musicGain,   midiFreq(ln), time, 0.85, 'sine', 0.09, 0.004);
+    playToneTo(etherDelay,  midiFreq(ln), time, 0.45, 'sine', 0.05, 0.004);
+  }
+  if (inBar === 0 || inBar === 8) softThump(time);   // gentle heartbeat pulse
+}
+// pick a main theme, avoiding the one that just played
+function pickMain(exclude) {
+  const pool = MAIN_SONGS.filter(s => s !== exclude);
+  return pool[Math.floor(Math.random() * pool.length)] || MAIN_SONGS[0];
+}
+let curSong = null, curMain = null, wasBoss = false;
+function startMusic() {
+  musicGain = actx.createGain(); musicGain.gain.value = CONFIG.audio.musicOn ? CONFIG.audio.musicVolume : 0;
+  musicGain.connect(masterGain);
+  // metal guitar bus: (notes) -> distortion -> tone lowpass -> music
+  metalDist = actx.createWaveShaper(); metalDist.curve = makeDistCurve(60); metalDist.oversample = '2x';
+  const metalTone = actx.createBiquadFilter(); metalTone.type = 'lowpass'; metalTone.frequency.value = 3200;
+  metalDist.connect(metalTone); metalTone.connect(musicGain);
+  // ethereal echo bus: delay with feedback -> music (bells routed here for space)
+  etherDelay = actx.createDelay(1.0); etherDelay.delayTime.value = 0.34;
+  const etherFb = actx.createGain(); etherFb.gain.value = 0.40;
+  etherDelay.connect(etherFb); etherFb.connect(etherDelay);
+  const etherWet = actx.createGain(); etherWet.gain.value = 0.55;
+  etherDelay.connect(etherWet); etherWet.connect(musicGain);
+  musicStep = 0; musicNextTime = actx.currentTime + 0.1;
+  curSong = null; curMain = null; wasBoss = false;
+  musicTimer = setInterval(() => {
+    if (!actx) return;
+    while (musicNextTime < actx.currentTime + 0.12) {   // schedule-ahead window
+      const boss = !!getBoss();
+      let song;
+      if (boss) {
+        song = BOSS_SONG;
+      } else {
+        // entering a fresh stretch (start of run, or just beat a boss) -> new random main
+        if (!curMain || wasBoss) curMain = pickMain(curMain);
+        song = curMain;
+      }
+      wasBoss = boss;
+      if (song !== curSong) { curSong = song; musicStep = 0; }   // hard-cut to the new theme, from its top
+      scheduleMusicStep(musicNextTime, musicStep, song);
+      musicNextTime += 60 / song.bpm / 4;
+      musicStep++;
+    }
+  }, 25);
+}
+function blip(freq, dur, type, gain, slideTo) {
+  if (!CONFIG.audio.sfxOn || !actx) return;
+  const t = actx.currentTime;
+  const osc = actx.createOscillator();
+  const g = actx.createGain();
+  osc.type = type || 'triangle';
+  osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime((gain || 0.3) * CONFIG.audio.volume, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  osc.connect(g).connect(sfxGain);
+  osc.start(t); osc.stop(t + dur + 0.02);
+}
+function sndReloadStart() { blip(300, 0.08, 'square', 0.22, 200); }
+function sndReloadDone()  { blip(560, 0.10, 'sine', 0.28); setTimeout(() => blip(840, 0.14, 'sine', 0.24), 70); }
+function sndFire()         { blip(280, 0.10, 'sawtooth', 0.25, 200); }
+function sndBounce(charge) { blip(360 + charge * 130, 0.06, 'triangle', 0.26); }
+function sndFizzle()       { blip(180, 0.22, 'sine', 0.20, 90); }
+function sndCatch(charge)  { // pleasant two-note chime, higher with charge
+  blip(520 + charge*60, 0.12, 'sine', 0.30);
+  setTimeout(() => blip(780 + charge*80, 0.16, 'sine', 0.26), 60);
+}
+function sndHit()          { blip(120, 0.30, 'sawtooth', 0.4, 60); }
+function sndFocusIn()      { blip(300, 0.30, 'sine', 0.18, 120); }
+function sndFocusOut()     { blip(140, 0.25, 'sine', 0.16, 320); }
+
+/* ============================================================================
+ * SECTION 8 — INPUT
+ * ==========================================================================*/
+const keys = {};
+let mouseX = AW * 0.5, mouseY = AH * 0.4, wantFire = false, rmbFocus = false;
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (gameState === 'title') { audioInit(); resetGame(); return; }   // any key starts the run
+  if (k === 'p') {
+    if (gameState === 'playing') gameState = 'paused';
+    else if (gameState === 'paused') gameState = 'playing';
+  }
+  if (k === 'r') {
+    if (gameState === 'gameover' || gameState === 'paused') resetGame();   // restart the run
+    else if (gameState === 'playing') startReload();                       // manual reload
+  }
+  if (k === 'm') { CONFIG.audio.musicOn = !CONFIG.audio.musicOn; if (musicGain) musicGain.gain.value = CONFIG.audio.musicOn ? CONFIG.audio.musicVolume : 0; }
+  if (k === 'n') { CONFIG.audio.sfxOn = !CONFIG.audio.sfxOn; if (sfxGain) sfxGain.gain.value = CONFIG.audio.sfxOn ? 1 : 0; }
+  if (gameState === 'upgrade') {
+    if (k === '1') pickUpgrade(0);
+    else if (k === '2') pickUpgrade(1);
+    else if (k === '3') pickUpgrade(2);
+  }
+  if ([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(k)) e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  mouseX = (e.clientX - rect.left) / viewScale;
+  mouseY = (e.clientY - rect.top)  / viewScale;
+});
+canvas.addEventListener('mousedown', e => {
+  audioInit();
+  if (gameState === 'title') { resetGame(); return; }   // click to start
+  if (gameState === 'upgrade') {
+    if (e.button === 0) {
+      const rects = cardRects();
+      for (let i = 0; i < offer.length; i++) {
+        const r = rects[i];
+        if (mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h) { pickUpgrade(i); break; }
+      }
+    }
+    return;
+  }
+  if (e.button === 0) wantFire = true;
+  if (e.button === 2) rmbFocus = true;
+});
+addEventListener('mouseup', e => {
+  if (e.button === 0) wantFire = false;
+  if (e.button === 2) rmbFocus = false;
+});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+/* ============================================================================
+ * SECTION 9 — CORE PHYSICS: continuous-collision bullet step  (Phase-1 core)
+ * ==========================================================================*/
+function onBounce(b, hx, hy) {
+  b.bounces++;
+  if (b.charge < chargeCap()) b.charge++;
+  const target = CONFIG.bullet.baseSpeed + b.charge * CONFIG.bullet.speedPerCharge;
+  const spd = len(b.vx, b.vy) || 1e-9;
+  b.vx = b.vx / spd * target; b.vy = b.vy / spd * target;
+  const col = chargeColor(b.charge);
+  burst(hx, hy, CONFIG.fx.sparkPerBounce, 120 + b.charge * 40, 0.35, 2 + b.charge * 0.4, col);
+  addShake(CONFIG.fx.shakePerBounce * (1 + b.charge * 0.5));
+  sndBounce(b.charge);
+}
+function fizzle(b) {
+  burst(b.x, b.y, CONFIG.fx.sparkPerFizzle, 90, 0.5, 2.4, chargeColor(b.charge));
+  sndFizzle();
+  b.active = false;
+}
+function stepBullet(b, dt) {
+  b.age += dt;
+  let remaining = dt, iter = 0;
+  while (remaining > 1e-6 && iter < CONFIG.ccd.maxIterations) {
+    iter++;
+    const sx = b.x, sy = b.y;
+    const dx = b.vx * remaining, dy = b.vy * remaining;
+    const hit = nearestHit(sx, sy, dx, dy);
+    // sub-segment travelled this iteration (up to the wall, or the whole step)
+    const ex = hit ? sx + dx * hit.t : sx + dx;
+    const ey = hit ? sy + dy * hit.t : sy + dy;
+    const redirected = checkBulletEnemies(b, sx, sy, ex, ey);
+    if (!b.active) return;                    // consumed by a kill
+    if (redirected) continue;                 // deflected / split — recompute travel from new state
+
+    if (!hit) { b.x = ex; b.y = ey; remaining = 0; break; }
+
+    b.x = ex; b.y = ey;
+    if (hit.wall.type === 'absorb') { fizzle(b); return; }   // absorptive wall eats the bullet (ammo lost)
+    const r = reflectDir(b.vx, b.vy, hit.wall.nx, hit.wall.ny);
+    b.vx = r.vx; b.vy = r.vy;
+    b.x += r.nx * CONFIG.ccd.epsilon; b.y += r.ny * CONFIG.ccd.epsilon;
+    b.hitIds.length = 0;                       // a bounce re-arms the bullet against enemies it passed
+    onBounce(b, ex, ey);
+    if (hit.wall.type === 'break') damageWall(hit.wall, ex, ey);   // breakable chips away
+    if (b.bounces > CONFIG.bullet.maxBounces) { fizzle(b); return; }
+    remaining *= (1 - hit.t);
+  }
+  if (b.age >= CONFIG.bullet.lifespan) fizzle(b);
+}
+
+/* Aim-preview trace — REUSES nearestHit + reflectDir + the same epsilon nudge,
+ * so the previewed path is geometrically identical to a real bullet's.        */
+function tracePath(x, y, dirX, dirY, maxBounces) {
+  const pts = [{ x, y }];
+  let px = x, py = y, vx = dirX, vy = dirY, bounces = 0, guard = 0;
+  const reach = AW + AH; // long enough to cross the closed arena in one cast
+  while (bounces <= maxBounces && guard < CONFIG.focus.previewMaxSegs) {
+    guard++;
+    const dx = vx * reach, dy = vy * reach;
+    const hit = nearestHit(px, py, dx, dy);
+    if (!hit) { pts.push({ x: px + dx, y: py + dy }); break; }
+    const hx = px + dx * hit.t, hy = py + dy * hit.t;
+    pts.push({ x: hx, y: hy });
+    if (hit.wall.type === 'absorb') break;     // preview ends where the bullet would die
+    const r = reflectDir(vx, vy, hit.wall.nx, hit.wall.ny);
+    vx = r.vx; vy = r.vy;
+    px = hx + r.nx * CONFIG.ccd.epsilon; py = hy + r.ny * CONFIG.ccd.epsilon;
+    bounces++;
+  }
+  return pts;
+}
+
+/* ============================================================================
+ * SECTION 10 — CATCH / SELF-DAMAGE
+ * ==========================================================================*/
+function doCatch(b) {
+  ammo = Math.min(maxAmmo(), ammo + 1);
+  const gain = Math.round(CONFIG.economy.catchScorePerCharge * (b.charge + 1) * comboMult());
+  score += gain;
+  if (combo > 0) comboTimer = CONFIG.combo.decay;   // catching keeps your chain alive
+  floatText(b.x, b.y - 12, '+' + gain, CONFIG.palette.catch, 20);
+  burst(b.x, b.y, CONFIG.fx.sparkPerCatch, 150, 0.5, 2.6, CONFIG.palette.catch);
+  addShake(1.6);
+  catchSlowTimer = CONFIG.economy.catchSlow;
+  sndCatch(b.charge);
+  b.active = false;
+}
+function doSelfHit(b) {
+  const over = b.charge - CONFIG.economy.catchSafeCharge; // >= 1 here
+  const dmg = CONFIG.selfDamage.base + CONFIG.selfDamage.step * (over - 1);
+  burst(b.x, b.y, CONFIG.fx.sparkPerHit, 200, 0.5, 3, CONFIG.palette.danger);
+  addShake(6 + b.charge * 1.2);
+  b.active = false;
+  damagePlayer(dmg, b.x, b.y, CONFIG.selfDamage.iFrames);
+}
+
+// ---- bullet -> enemy (consumed on impact, ammo refunded) -------------------
+function checkBulletEnemies(b, sx, sy, ex, ey) {
+  const br = CONFIG.bullet.radius;
+  // hit the FIRST enemy along this sub-segment (nearest to where the bullet started)
+  let best = null, bestD = Infinity;
+  for (const e of enemies) {
+    if (!e.active || e.spawn > 0) continue;
+    if (b.hitIds.indexOf(e.id) !== -1) continue;    // already shrugged off this one (until a bounce)
+    const c = closestOnSeg(e.x, e.y, sx, sy, ex, ey);
+    if (len(e.x - c.x, e.y - c.y) <= e.radius + br) {
+      const d = len(e.x - sx, e.y - sy);
+      if (d < bestD) { bestD = d; best = e; }
+    }
+  }
+  return best ? hitEnemy(best, b) : false;   // returns true if the bullet was redirected
+}
+function reclaimBullet(b) {
+  ammo = Math.min(maxAmmo(), ammo + 1);   // kill returns the bullet's ammo
+  b.active = false;
+  blip(660, 0.05, 'sine', 0.18);          // soft "ammo back" tick
+}
+function deflectBullet(b, e) {
+  // reflect about the radial normal (from deflector center out to the bullet)
+  let nx = b.x - e.x, ny = b.y - e.y; const l = len(nx, ny) || 1; nx /= l; ny /= l;
+  const r = reflectDir(b.vx, b.vy, nx, ny);
+  b.vx = r.vx; b.vy = r.vy;
+  b.x = e.x + nx * (e.radius + CONFIG.bullet.radius + 3);   // shove clear of the shield
+  b.y = e.y + ny * (e.radius + CONFIG.bullet.radius + 3);
+  b.hitIds.length = 0;
+  onBounce(b, b.x, b.y);              // counts as a bounce (charges up -> now a threat to YOU)
+  blip(500, 0.06, 'triangle', 0.24);
+}
+function prismSplit(b, e) {
+  const P = CONFIG.enemies.prism;
+  b.hitIds.push(e.id);
+  if (b.splits >= P.maxSplits) return;              // cap the fan-out
+  b.splits++;
+  const ang = Math.atan2(b.vy, b.vx), spd = len(b.vx, b.vy);
+  b.vx = Math.cos(ang + P.spread) * spd; b.vy = Math.sin(ang + P.spread) * spd;
+  const nb = spawnBulletVel(b.x, b.y, Math.cos(ang - P.spread) * spd, Math.sin(ang - P.spread) * spd, b.charge);
+  if (nb) { nb.splits = b.splits; nb.hitIds.push(e.id); }
+  burst(e.x, e.y, 10, 150, 0.35, 2.4, P.color);
+  blip(720, 0.06, 'sine', 0.18);
+}
+function damageWall(w, x, y) {
+  w.hp--;
+  burst(x, y, 8, 130, 0.35, 2.2, '#ffd27a');
+  blip(200, 0.05, 'square', 0.2);
+  if (w.hp <= 0) {
+    w.active = false;
+    burst((w.ax + w.bx) / 2, (w.ay + w.by) / 2, 22, 190, 0.6, 3, '#ffd27a');
+    blip(120, 0.22, 'sawtooth', 0.3, 60); addShake(3);
+  }
+}
+// returns true if the bullet's trajectory was redirected (deflect / prism split)
+function hitEnemy(e, b) {
+  const t = CONFIG.enemies[e.type];
+  if (e.type === 'prism') { prismSplit(b, e); return true; }
+  if (e.type === 'deflector') {
+    // reflect if the bullet struck the FRONT arc; a flank/rear hit kills normally
+    let d = Math.atan2(b.y - e.y, b.x - e.x) - e.face;
+    while (d >  Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    if (Math.abs(d) < (t.arcDeg * Math.PI / 180) / 2) { deflectBullet(b, e); return true; }
+  }
+  // Armored shrugs off under-charged shots: bullet keeps flying (no refund) so you
+  // can bank it off a wall to build charge and come back around.
+  if (e.type === 'armored' && b.charge < t.armorCharge) {
+    b.hitIds.push(e.id);               // don't re-clink the same armor until it bounces
+    burst(e.x, e.y, 6, 90, 0.25, 2, '#d0c0ff');
+    blip(230, 0.05, 'square', 0.16);   // "clink" — shrugged off by armor
+    return false;
+  }
+  // Damaging hit.  Boss takes damage equal to the bullet's charge (rewards banking).
+  const dmg = (e.type === 'boss') ? Math.max(1, b.charge) : 1;
+  e.hp -= dmg;
+  burst(e.x, e.y, 8, 130, 0.3, 2.4, chargeColor(b.charge));
+  if (e.type === 'boss' && e.hp > 0) { addShake(2); floatText(e.x, e.y - e.radius - 6, '-' + dmg, '#ffd0d8', 16); }
+  if (e.hp <= 0) killEnemy(e, b);
+  if (b.pierceLeft > 0) { b.pierceLeft--; b.hitIds.push(e.id); }  // pierce: keep flying, keep charge
+  else reclaimBullet(b);
+  return false;
+}
+function killEnemy(e, b) {
+  const t = CONFIG.enemies[e.type];
+  // combo: chain kills raise the multiplier
+  combo++; comboTimer = CONFIG.combo.decay;
+  const mult = comboMult();
+  const gain = Math.round((t.score + b.charge * CONFIG.combat.scorePerCharge) * mult);
+  score += gain;
+  const tag = mult > 1 ? '+' + gain + '  x' + mult.toFixed(1) : '+' + gain;
+  floatText(e.x, e.y - 14, tag, mult > 1.5 ? CONFIG.palette.catch : '#eaffff', 18 + Math.min(10, combo));
+  // pitch rises with the combo
+  blip(300 + b.charge * 80 + combo * 40, 0.10, 'triangle', 0.28);
+  e.active = false;
+
+  if (e.type === 'boss') {
+    // big death: multi-burst, hit-stop, screen flash
+    for (let k = 0; k < 5; k++) burst(e.x + (Math.random()-0.5)*e.radius, e.y + (Math.random()-0.5)*e.radius, 30, 300, 0.9, 4, t.color);
+    addShake(20); hitStopTimer = Math.max(hitStopTimer, 0.16); player.flash = 0.6;
+    blip(90, 0.7, 'sawtooth', 0.5, 40); setTimeout(() => blip(200, 0.5, 'square', 0.3, 60), 120);
+    floatText(e.x, e.y, 'BOSS DOWN!', CONFIG.palette.catch, 40);
+    return;
+  }
+
+  burst(e.x, e.y, 22, 210, 0.5, 3, t.color);
+  addShake(3 + b.charge);
+  hitStopTimer = Math.max(hitStopTimer, 0.04 + Math.min(0.06, combo * 0.008));
+  if (e.type === 'splitter') {
+    for (let i = 0; i < t.splitInto; i++)
+      spawnMiniAt(e.x, e.y, (i / t.splitInto) * Math.PI * 2 + Math.random());
+  }
+}
+
+// ---- player damage / death -------------------------------------------------
+function damagePlayer(amt, sx, sy, iframes) {
+  if (player.invuln > 0 || gameState !== 'playing') return;
+  player.hp -= amt;
+  player.invuln = iframes;
+  player.flash = 1;
+  hitStopTimer = Math.max(hitStopTimer, CONFIG.selfDamage.hitStop);
+  addShake(7);
+  let kx = player.x - sx, ky = player.y - sy; const kl = len(kx, ky) || 1;
+  player.vx += kx / kl * 300; player.vy += ky / kl * 300;   // knockback
+  floatText(player.x, player.y - 26, '-' + Math.round(amt), CONFIG.palette.danger, 18);
+  sndHit();
+  if (player.hp <= 0) loseLife();
+}
+function loseLife() {
+  lives--;
+  addShake(12); combo = 0;
+  burst(player.x, player.y, 40, 240, 0.7, 3.2, CONFIG.palette.danger);
+  if (lives <= 0) { gameOver(); return; }
+  blip(160, 0.4, 'sawtooth', 0.4, 60);
+  // respawn and replay the current room from scratch
+  player.hp = CONFIG.player.hp; player.invuln = 1.4;
+  player.x = AW * 0.5; player.y = AH * 0.72; player.vx = 0; player.vy = 0;
+  for (const b of bullets) b.active = false;   // clear live shots on respawn
+  startRoom(room);
+  floatText(AW / 2, AH * 0.42, 'LIFE LOST · ' + lives + ' LEFT', CONFIG.palette.danger, 30);
+}
+function gameOver() {
+  if (gameState === 'gameover') return;
+  gameState = 'gameover';
+  if (score > highScore) highScore = score;
+  addShake(14);
+  burst(player.x, player.y, 44, 260, 0.8, 3.4, CONFIG.palette.danger);
+  blip(140, 0.5, 'sawtooth', 0.4, 50);
+}
+
+// ---- enemy AI + room flow --------------------------------------------------
+function updateEnemies(dt) {
+  const A = CONFIG.combat;
+  for (const e of enemies) {
+    if (!e.active) continue;
+    if (e.spawn > 0) e.spawn -= dt;
+    const t = CONFIG.enemies[e.type];
+    const dx = player.x - e.x, dy = player.y - e.y;
+
+    if (e.type === 'turret') {                 // stationary; aims + fires straight shots
+      e.face = Math.atan2(dy, dx);
+      e.ft -= dt;
+      if (e.spawn <= 0 && e.ft <= 0) {
+        fireEnemyBullet(e.x + Math.cos(e.face) * (e.radius + 6),
+                        e.y + Math.sin(e.face) * (e.radius + 6), e.face, t.shotSpeed);
+        e.ft = t.fireEvery; blip(260, 0.08, 'square', 0.2);
+      }
+    } else if (e.type === 'prism') {           // indestructible obstacle; just spins
+      e.rot += dt * 0.8;
+    } else {                                    // seeking movers (incl. boss)
+      const d = len(dx, dy) || 1;
+      if (t.speed > 0) {
+        e.vx += (dx / d) * A.seekAccel * dt;
+        e.vy += (dy / d) * A.seekAccel * dt;
+        const spd = len(e.vx, e.vy);
+        if (spd > t.speed) { e.vx = e.vx / spd * t.speed; e.vy = e.vy / spd * t.speed; }
+        e.x += e.vx * dt; e.y += e.vy * dt;
+      }
+      e.rot += dt * (e.type === 'boss' ? 0.6 : 1.4);
+      if (e.type === 'deflector') e.face = Math.atan2(dy, dx);   // front faces the player
+      if (e.type === 'boss') bossFire(e, t, dt);
+    }
+
+    // collide with walls (slide) — prisms & boss don't get shoved by walls
+    if (e.type !== 'prism' && e.type !== 'boss') {
+      for (const w of walls) {
+        if (!w.active) continue;
+        const c = closestOnSeg(e.x, e.y, w.ax, w.ay, w.bx, w.by);
+        let nx = e.x - c.x, ny = e.y - c.y, dd = len(nx, ny);
+        if (dd < e.radius) {
+          if (dd < 1e-6) { nx = w.nx; ny = w.ny; dd = 1; }
+          const push = e.radius - dd; nx /= dd; ny /= dd;
+          e.x += nx * push; e.y += ny * push;
+          const vd = e.vx * nx + e.vy * ny;
+          if (vd < 0) { e.vx -= vd * nx; e.vy -= vd * ny; }
+        }
+      }
+    }
+
+    // contact damage to player (prisms don't touch-damage)
+    if (e.type !== 'prism' && e.spawn <= 0 && player.invuln <= 0 &&
+        len(e.x - player.x, e.y - player.y) < e.radius + CONFIG.player.radius) {
+      damagePlayer(t.contact, e.x, e.y, A.contactIFrames);
+    }
+  }
+}
+function bossFire(e, t, dt) {
+  if (e.spawn > 0) return;
+  const enraged = e.hp / e.maxHp <= t.enrageAt;
+  // radial burst
+  e.ft -= dt;
+  if (e.ft <= 0) {
+    const n = t.burst + (enraged ? 4 : 0);
+    const base = e.rot;
+    for (let i = 0; i < n; i++) {
+      const a = base + (i / n) * Math.PI * 2;
+      fireEnemyBullet(e.x + Math.cos(a) * (e.radius + 4), e.y + Math.sin(a) * (e.radius + 4), a, t.shotSpeed);
+    }
+    e.ft = t.fireEvery * (enraged ? 0.62 : 1);
+    blip(110, 0.3, 'sawtooth', 0.35, 70); addShake(4);
+  }
+  // enraged: periodically spawn a couple of grunts
+  if (enraged) {
+    e.t2 -= dt;
+    if (e.t2 <= 0) {
+      spawnMiniAt(e.x + 40, e.y + 20, 0.6); spawnMiniAt(e.x - 40, e.y + 20, 2.5);
+      e.t2 = t.spawnEvery;
+      blip(180, 0.12, 'square', 0.2);
+    }
+  }
+}
+function updateEnemyBullets(dt) {
+  const EB = CONFIG.enemyBullet;
+  for (const eb of enemyBullets) {
+    if (!eb.active) continue;
+    eb.life -= dt;
+    if (eb.life <= 0) { eb.active = false; continue; }
+    const dx = eb.vx * dt, dy = eb.vy * dt;
+    const hit = nearestHit(eb.x, eb.y, dx, dy);
+    if (hit) {                                  // walls block turret fire (cover matters)
+      eb.x += dx * hit.t; eb.y += dy * hit.t;
+      burst(eb.x, eb.y, 5, 80, 0.25, 2, EB.color);
+      eb.active = false; continue;
+    }
+    eb.x += dx; eb.y += dy;
+    if (player.invuln <= 0 &&
+        len(eb.x - player.x, eb.y - player.y) < EB.radius + CONFIG.player.radius) {
+      eb.active = false;
+      damagePlayer(CONFIG.enemies.turret.shotDmg, eb.x, eb.y, CONFIG.combat.contactIFrames);
+    }
+  }
+}
+function updateAbilities(rawDt) {
+  if (up.recallCd > 0) up.recallCd -= rawDt;
+  if (recallTimer > 0) recallTimer -= rawDt;
+  if (up.recall && keys[' '] && up.recallCd <= 0 && gameState === 'playing') {
+    recallTimer = CONFIG.recall.duration; up.recallCd = CONFIG.recall.cooldown;
+    blip(220, 0.25, 'sine', 0.28, 520); addShake(3);
+    floatText(player.x, player.y - 30, 'RECALL', CONFIG.palette.player, 20);
+  }
+  // manual reload (real-time, so Focus doesn't stretch it)
+  if (reloadTimer > 0 && gameState === 'playing') {
+    reloadTimer -= rawDt;
+    if (reloadTimer <= 0) {
+      reloadTimer = 0; ammo = maxAmmo();
+      sndReloadDone(); floatText(player.x, player.y - 30, 'RELOADED', CONFIG.palette.player, 20);
+    }
+  }
+}
+function startReload() {
+  if (reloadTimer > 0 || ammo >= maxAmmo()) return;   // already reloading / already full
+  reloadTimer = CONFIG.economy.reloadTime;
+  sndReloadStart();
+  floatText(player.x, player.y - 30, 'RELOADING…', 'rgba(180,220,255,0.9)', 18);
+}
+function startRoom(n) {
+  room = n;
+  buildRoom(n);                 // sets walls, spawns enemies/obstacles, clears enemy bullets
+  ammo = maxAmmo();
+  focus.meter = focusMax(); focus.depleted = false;
+  recallTimer = 0; reloadTimer = 0;
+  gameState = 'playing';
+}
+function triggerRoomClear() {
+  gameState = 'roomclear';
+  roomClearTimer = CONFIG.combat.roomClearDelay;
+  const bonus = CONFIG.combat.roomClearBonus * room;
+  score += bonus;
+  floatText(AW / 2, AH * 0.42, 'ROOM ' + room + ' CLEAR  +' + bonus, CONFIG.palette.catch, 34);
+  sndCatch(3);
+}
+
+// ---- upgrades: pick 1 of 3 between rooms; each modifies the verb -----------
+const UPGRADES = [
+  { id:'ammo',    name:'+1 MAX AMMO',   desc:'Bigger ammo pool.',                         apply:()=>{ up.maxAmmoBonus++; } },
+  { id:'pierce',  name:'PIERCE +1',     desc:'Bullets pass through one more enemy without stopping — no charge lost.', apply:()=>{ up.pierce++; } },
+  { id:'catch',   name:'WIDE HANDS',    desc:'Larger bullet-catch radius.',               apply:()=>{ up.catchRadiusBonus += 16; } },
+  { id:'hot',     name:'HOT START',     desc:'Bullets leave the muzzle at +1 charge.',    apply:()=>{ up.startCharge++; } },
+  { id:'cap',     name:'CHARGE CAP +1', desc:'Raise the maximum charge a bullet can reach.', apply:()=>{ up.chargeCapBonus++; } },
+  { id:'focus',   name:'DEEP FOCUS',    desc:'+40 Focus meter and it drains 20% slower.', apply:()=>{ up.focusMeterBonus += 40; up.focusDrainMult *= 0.8; } },
+  { id:'preview', name:'FARSIGHT',      desc:'Aim-preview traces one extra bounce.',      apply:()=>{ up.previewBonus++; } },
+  { id:'recall',  name:'RECALL',        desc:'Press SPACE to curve all live bullets back toward you (cooldown).', apply:()=>{ up.recall = true; }, once:true },
+  { id:'life',    name:'EXTRA LIFE',    desc:'+1 life. Death replays the room instead of ending the run.', apply:()=>{ lives++; } },
+  { id:'heal',    name:'FULL REPAIR',   desc:'Instantly restore your health bar to full.', apply:()=>{ player.hp = CONFIG.player.hp; } },
+];
+function rollUpgrades(k) {
+  const copy = UPGRADES.filter(u => !(u.once && takenOnce[u.id]));
+  const res = [];
+  while (res.length < k && copy.length) res.push(copy.splice(Math.floor(Math.random() * copy.length), 1)[0]);
+  return res;
+}
+function openUpgrade() {
+  offer = rollUpgrades(3);
+  if (offer.length === 0) { startRoom(room + 1); return; }
+  gameState = 'upgrade';
+}
+function pickUpgrade(i) {
+  const u = offer[i];
+  if (!u || gameState !== 'upgrade') return;
+  u.apply();
+  if (u.once) takenOnce[u.id] = true;
+  blip(600, 0.10, 'sine', 0.3); setTimeout(() => blip(900, 0.12, 'sine', 0.26), 70);
+  startRoom(room + 1);
+}
+
+/* ============================================================================
+ * SECTION 11 — UPDATE
+ * ==========================================================================*/
+let fireTimer = 0;
+
+function updateFocus(rawDt) {
+  const F = CONFIG.focus;
+  const M = focusMax();
+  const wantFocus = rmbFocus || !!keys['shift'];
+  const engageOK = focus.meter > 0 && !(focus.depleted && focus.meter < F.reEngage * M);
+  const was = focus.active;
+
+  if (wantFocus && engageOK) {
+    focus.active = true;
+    focus.meter -= F.drain * up.focusDrainMult * rawDt;
+    focus.regenTimer = F.regenDelay;
+    if (focus.meter <= 0) { focus.meter = 0; focus.active = false; focus.depleted = true; }
+  } else {
+    focus.active = false;
+    if (focus.regenTimer > 0) focus.regenTimer -= rawDt;
+    else focus.meter = Math.min(M, focus.meter + F.regen * rawDt);
+    if (focus.depleted && focus.meter >= F.reEngage * M) focus.depleted = false;
+  }
+  if (focus.active && !was) sndFocusIn();
+  if (!focus.active && was) sndFocusOut();
+
+  // eased visual/audio grading value
+  focusVis += ((focus.active ? 1 : 0) - focusVis) * (1 - Math.exp(-F.easeRate * rawDt));
+  if (lowpass) lowpass.frequency.value = lerp(20000, 650, focusVis); // Focus "whoomph" muffle
+}
+
+function updatePlayer(dt) {
+  player.aim = Math.atan2(mouseY - player.y, mouseX - player.x); // aim is instant (responsive)
+
+  let ix = 0, iy = 0;
+  if (keys['w'] || keys['arrowup'])    iy -= 1;
+  if (keys['s'] || keys['arrowdown'])  iy += 1;
+  if (keys['a'] || keys['arrowleft'])  ix -= 1;
+  if (keys['d'] || keys['arrowright']) ix += 1;
+  const il = len(ix, iy);
+  if (il > 0) { ix /= il; iy /= il; }
+
+  player.vx += ix * CONFIG.player.accel * dt;
+  player.vy += iy * CONFIG.player.accel * dt;
+  const fr = Math.exp(-CONFIG.player.friction * dt);
+  player.vx *= fr; player.vy *= fr;
+  const spd = len(player.vx, player.vy);
+  if (spd > CONFIG.player.maxSpeed) {
+    player.vx = player.vx / spd * CONFIG.player.maxSpeed;
+    player.vy = player.vy / spd * CONFIG.player.maxSpeed;
+  }
+  player.x += player.vx * dt; player.y += player.vy * dt;
+
+  const R = CONFIG.player.radius;
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    if (!w.active) continue;   // broken walls no longer block the player
+    const c = closestOnSeg(player.x, player.y, w.ax, w.ay, w.bx, w.by);
+    let dxp = player.x - c.x, dyp = player.y - c.y, d = len(dxp, dyp);
+    if (d < R) {
+      if (d < 1e-6) { dxp = w.nx; dyp = w.ny; d = 1; }
+      const push = R - d, nlx = dxp / d, nly = dyp / d;
+      player.x += nlx * push; player.y += nly * push;
+      const vdot = player.vx * nlx + player.vy * nly;
+      if (vdot < 0) { player.vx -= vdot * nlx; player.vy -= vdot * nly; }
+    }
+  }
+  if (player.invuln > 0) player.invuln -= dt;
+  if (player.flash > 0)  player.flash = Math.max(0, player.flash - dt * 3);
+}
+
+function tryFire(dt) {
+  fireTimer -= dt;
+  if (wantFire && fireTimer <= 0 && ammo > 0 && reloadTimer <= 0) {   // no firing mid-reload
+    const dx = Math.cos(player.aim), dy = Math.sin(player.aim);
+    const mx = player.x + dx * (CONFIG.player.radius + 6);
+    const my = player.y + dy * (CONFIG.player.radius + 6);
+    if (spawnBullet(mx, my, dx, dy)) {
+      ammo--; fireTimer = CONFIG.bullet.fireCooldown; sndFire(); addShake(0.8);
+      // muzzle flash
+      for (let i = 0; i < 5; i++) {
+        const a = player.aim + (Math.random() - 0.5) * 0.8;
+        spawnParticle(mx, my, Math.cos(a) * 180, Math.sin(a) * 180, 0.18, 2.4, chargeColor(up.startCharge));
+      }
+    }
+  }
+}
+
+function updateBullets(dt) {
+  const cr = catchR(), arm = cr + CONFIG.economy.catchArmMargin;   // must clear the ring first
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    if (!b.active) continue;
+    // Recall: curve the bullet toward the player, preserving its speed
+    if (recallTimer > 0) {
+      let rx = player.x - b.x, ry = player.y - b.y; const rl = len(rx, ry) || 1;
+      b.vx += (rx / rl) * CONFIG.recall.strength * dt;
+      b.vy += (ry / rl) * CONFIG.recall.strength * dt;
+      const target = CONFIG.bullet.baseSpeed + b.charge * CONFIG.bullet.speedPerCharge;
+      const s = len(b.vx, b.vy) || 1; b.vx = b.vx / s * target; b.vy = b.vy / s * target;
+    }
+    b.trail.push(b.x, b.y);
+    if (b.trail.length > CONFIG.bullet.trailMax * 2) b.trail.splice(0, 2);
+    stepBullet(b, dt);
+    if (!b.active) continue;
+
+    // catch / self-damage vs player
+    const d = len(b.x - player.x, b.y - player.y);
+    if (!b.armed) { if (d > arm) b.armed = true; }   // arm once it leaves you
+    else if (d < cr) {
+      if (b.charge <= CONFIG.economy.catchSafeCharge) doCatch(b);
+      else if (player.invuln <= 0) doSelfHit(b);
+    }
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p.active) continue;
+    p.life -= dt;
+    if (p.life <= 0) { p.active = false; continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.92; p.vy *= 0.92;
+  }
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i];
+    if (!t.active) continue;
+    t.life -= dt;
+    if (t.life <= 0) { t.active = false; continue; }
+    t.y += t.vy * dt; t.vy *= 0.94;
+  }
+}
+
+// ANTI-SOFTLOCK: never strand the player with no ammo AND no bullets to catch.
+function checkAmmoStarve(rawDt) {
+  let anyLive = false;
+  for (const b of bullets) if (b.active) { anyLive = true; break; }
+  if (ammo === 0 && !anyLive) {
+    emptyTimer += rawDt;
+    if (emptyTimer >= CONFIG.economy.emptyRefill) {
+      ammo = maxAmmo();
+      emptyTimer = 0;
+      floatText(player.x, player.y - 30, 'AMMO RESTORED', CONFIG.palette.player, 18);
+      sndCatch(0);
+    }
+  } else {
+    emptyTimer = 0;
+  }
+}
+
+// world update runs on scaled dt; Focus/meter runs on real dt
+function update(dt, rawDt) {
+  updatePlayer(dt);
+  updateEnemies(dt);
+  updateEnemyBullets(dt);
+  tryFire(dt);
+  updateBullets(dt);
+  updateParticles(dt);
+  checkAmmoStarve(rawDt);
+  if (combo > 0) { comboTimer -= dt; if (comboTimer <= 0) combo = 0; }   // combo decay
+  shake *= Math.exp(-CONFIG.fx.shakeDecay * rawDt);
+}
+
+/* ============================================================================
+ * SECTION 12 — RENDER
+ * ==========================================================================*/
+function drawBackground() {
+  ctx.fillStyle = CONFIG.palette.bg;
+  ctx.fillRect(0, 0, AW, AH);
+  ctx.strokeStyle = CONFIG.palette.grid;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x <= AW; x += 64) { ctx.moveTo(x, 0); ctx.lineTo(x, AH); }
+  for (let y = 0; y <= AH; y += 64) { ctx.moveTo(0, y); ctx.lineTo(AW, y); }
+  ctx.stroke();
+}
+function drawWalls() {
+  ctx.lineCap = 'round';
+  for (const w of walls) {
+    if (!w.active) continue;
+    let col, glow, width = 5, alpha = 1, blur = 14;
+    if (w.type === 'absorb') {        // matte, low glow => "no bounce, bullet dies"
+      col = '#7a2d4e'; glow = '#b03464'; width = 9; blur = 4;
+    } else if (w.type === 'break') {  // amber, fades as it cracks
+      col = '#e0a850'; glow = '#ffcf6a'; width = 9; alpha = 0.35 + 0.65 * (w.hp / w.maxHp);
+    } else {
+      col = CONFIG.palette.wall; glow = CONFIG.palette.wallGlow;
+    }
+    ctx.globalAlpha = alpha; ctx.shadowBlur = blur; ctx.shadowColor = glow;
+    ctx.strokeStyle = col; ctx.lineWidth = width;
+    ctx.beginPath(); ctx.moveTo(w.ax, w.ay); ctx.lineTo(w.bx, w.by); ctx.stroke();
+  }
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function drawEnemyBullets() {
+  const EB = CONFIG.enemyBullet;
+  for (const eb of enemyBullets) {
+    if (!eb.active) continue;
+    ctx.shadowBlur = 10; ctx.shadowColor = EB.color; ctx.fillStyle = EB.color;
+    ctx.beginPath(); ctx.arc(eb.x, eb.y, EB.radius, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0; ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(eb.x, eb.y, EB.radius * 0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+}
+function poly(cx, cy, r, sides, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rot + i / sides * Math.PI * 2;
+    const px = cx + Math.cos(a) * r, py = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawEnemies() {
+  for (const e of enemies) {
+    if (!e.active) continue;
+    const t = CONFIG.enemies[e.type];
+    const grow = e.spawn > 0 ? clamp(1 - e.spawn / CONFIG.combat.spawnGrace, 0, 1) : 1;
+    const r = e.radius * (0.4 + 0.6 * grow);
+    const rot = (e.type === 'deflector' || e.type === 'turret') ? e.face : e.rot;
+    const baseA = e.spawn > 0 ? 0.4 + 0.6 * grow : 1;
+    ctx.save();
+    ctx.globalAlpha = baseA;
+    ctx.shadowBlur = 16; ctx.shadowColor = t.color;
+    ctx.lineWidth = 3; ctx.strokeStyle = t.color; ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    poly(e.x, e.y, r, t.sides, rot); ctx.fill(); ctx.stroke();
+
+    if (e.type === 'armored') {              // shield ring => "needs a charged shot"
+      ctx.shadowBlur = 8; ctx.lineWidth = 2; ctx.globalAlpha = baseA * 0.7; ctx.strokeStyle = '#e0d0ff';
+      poly(e.x, e.y, r + 7, t.sides, -e.rot * 0.6); ctx.stroke();
+    } else if (e.type === 'deflector') {     // bright reflective FRONT arc
+      const half = (t.arcDeg * Math.PI / 180) / 2;
+      ctx.shadowBlur = 12; ctx.lineWidth = 4; ctx.strokeStyle = '#d6fff4';
+      ctx.beginPath(); ctx.arc(e.x, e.y, r + 5, e.face - half, e.face + half); ctx.stroke();
+    } else if (e.type === 'turret') {        // barrel + firing tell
+      ctx.shadowBlur = 10; ctx.lineWidth = 5; ctx.strokeStyle = t.color;
+      ctx.beginPath(); ctx.moveTo(e.x, e.y);
+      ctx.lineTo(e.x + Math.cos(e.face) * (r + 13), e.y + Math.sin(e.face) * (r + 13)); ctx.stroke();
+      const chg = clamp(1 - e.ft / t.fireEvery, 0, 1);
+      ctx.globalAlpha = baseA * chg; ctx.fillStyle = '#fff'; ctx.shadowBlur = 8;
+      ctx.beginPath(); ctx.arc(e.x + Math.cos(e.face)*(r+13), e.y + Math.sin(e.face)*(r+13), 3.5, 0, Math.PI*2); ctx.fill();
+    } else if (e.type === 'prism') {         // inner refraction triangle
+      ctx.shadowBlur = 10; ctx.lineWidth = 2; ctx.globalAlpha = baseA * 0.85; ctx.strokeStyle = '#e6ffff';
+      poly(e.x, e.y, r * 0.55, 3, -e.rot * 1.4); ctx.stroke();
+    } else if (e.type === 'boss') {          // pulsing rings; reddens when enraged
+      const enraged = e.hp / e.maxHp <= t.enrageAt;
+      const pulse = 1 + 0.05 * Math.sin(e.rot * 6);
+      ctx.shadowBlur = 26; ctx.lineWidth = 4;
+      ctx.strokeStyle = enraged ? '#ff2d4d' : t.color;
+      poly(e.x, e.y, r * pulse, t.sides, -e.rot * 0.5); ctx.stroke();
+      ctx.globalAlpha = baseA * 0.8; ctx.lineWidth = 2;
+      poly(e.x, e.y, r * 0.6, t.sides, e.rot * 0.9); ctx.stroke();
+      if (enraged) { ctx.globalAlpha = baseA * (0.4 + 0.3 * Math.sin(e.rot * 10)); poly(e.x, e.y, r * 1.12, t.sides, e.rot); ctx.stroke(); }
+    }
+    if (e.type !== 'prism') {                // core dot (obstacles skip it)
+      ctx.shadowBlur = 0; ctx.globalAlpha = baseA; ctx.fillStyle = t.color;
+      ctx.beginPath(); ctx.arc(e.x, e.y, r * 0.28, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function drawAimPreview() {
+  if (focusVis < 0.03) return;
+  const dx = Math.cos(player.aim), dy = Math.sin(player.aim);
+  const mx = player.x + dx * (CONFIG.player.radius + 6);
+  const my = player.y + dy * (CONFIG.player.radius + 6);
+  const pts = tracePath(mx, my, dx, dy, previewCount());
+  ctx.save();
+  ctx.globalAlpha = 0.85 * focusVis;
+  ctx.setLineDash([10, 9]);
+  ctx.lineCap = 'round';
+  ctx.shadowBlur = 8; ctx.shadowColor = '#bfe6ff';
+  for (let i = 1; i < pts.length; i++) {
+    const a = 1 - (i - 1) / pts.length;           // fade along the path
+    ctx.globalAlpha = (0.25 + 0.6 * a) * focusVis;
+    ctx.strokeStyle = i === 1 ? '#eaffff' : '#9fd4ff';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.moveTo(pts[i-1].x, pts[i-1].y); ctx.lineTo(pts[i].x, pts[i].y); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  // bounce dots
+  for (let i = 1; i < pts.length - 1; i++) {
+    ctx.globalAlpha = 0.8 * focusVis; ctx.fillStyle = '#eaffff';
+    ctx.beginPath(); ctx.arc(pts[i].x, pts[i].y, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function drawParticles() {
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p.active) continue;
+    const a = clamp(p.life / p.maxLife, 0, 1);
+    ctx.globalAlpha = a; ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * a + 0.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawBullets() {
+  for (let i = 0; i < bullets.length; i++) {
+    const b = bullets[i];
+    if (!b.active) continue;
+    const col = chargeColor(b.charge);
+    const rad = CONFIG.bullet.radius + b.charge * CONFIG.bullet.radiusPerCharge;
+    const dangerous = b.charge > CONFIG.economy.catchSafeCharge;
+
+    if (b.trail.length >= 4) {
+      ctx.lineCap = 'round'; ctx.strokeStyle = col;
+      ctx.shadowBlur = 8; ctx.shadowColor = col;
+      const n = b.trail.length / 2;
+      for (let j = 1; j < n; j++) {
+        const a = j / n;
+        ctx.globalAlpha = a * 0.5; ctx.lineWidth = rad * a;
+        ctx.beginPath();
+        ctx.moveTo(b.trail[(j-1)*2], b.trail[(j-1)*2+1]);
+        ctx.lineTo(b.trail[j*2], b.trail[j*2+1]);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // danger ring on over-charged (can't safely catch) bullets
+    if (dangerous) {
+      ctx.globalAlpha = 0.6 + 0.4 * Math.sin(b.age * 20);
+      ctx.strokeStyle = CONFIG.palette.danger; ctx.lineWidth = 2;
+      ctx.shadowBlur = 10; ctx.shadowColor = CONFIG.palette.danger;
+      ctx.beginPath(); ctx.arc(b.x, b.y, rad + 5, 0, Math.PI * 2); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.shadowBlur = 12 + b.charge * 6; ctx.shadowColor = col;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(b.x, b.y, rad, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.3 + b.charge * 0.12) + ')';
+    ctx.beginPath(); ctx.arc(b.x, b.y, rad * 0.45, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function drawPlayer() {
+  ctx.save();
+  ctx.translate(player.x, player.y);
+  const hurt = player.flash > 0;
+  const col = hurt ? CONFIG.palette.danger : CONFIG.palette.player;
+  ctx.globalAlpha = (player.invuln > 0 && Math.floor(player.invuln * 20) % 2) ? 0.4 : 1;
+  ctx.shadowBlur = 18; ctx.shadowColor = col;
+  ctx.strokeStyle = col; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, CONFIG.player.radius, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = hurt ? 'rgba(255,58,94,0.22)' : 'rgba(55,224,255,0.15)';
+  ctx.beginPath(); ctx.arc(0, 0, CONFIG.player.radius, 0, Math.PI * 2); ctx.fill();
+  // faint catch-radius ring
+  ctx.globalAlpha *= 0.18; ctx.lineWidth = 1.5; ctx.shadowBlur = 0;
+  ctx.strokeStyle = CONFIG.palette.catch;
+  ctx.beginPath(); ctx.arc(0, 0, catchR(), 0, Math.PI * 2); ctx.stroke();
+  // Focus ring — a rotating dashed halo while in Focus
+  if (focusVis > 0.03) {
+    ctx.globalAlpha = 0.5 * focusVis; ctx.strokeStyle = '#bfe6ff'; ctx.lineWidth = 2;
+    ctx.setLineDash([6, 8]); ctx.lineDashOffset = -animT * 40;
+    ctx.beginPath(); ctx.arc(0, 0, CONFIG.player.radius + 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // reload progress ring (sweeps as the 3s reload completes)
+  if (reloadTimer > 0) {
+    const prog = 1 - reloadTimer / CONFIG.economy.reloadTime;
+    ctx.globalAlpha = 1; ctx.shadowBlur = 10; ctx.shadowColor = CONFIG.palette.player;
+    ctx.strokeStyle = 'rgba(120,160,210,0.35)'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, CONFIG.player.radius + 8, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = CONFIG.palette.player; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, CONFIG.player.radius + 8, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2); ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+  ctx.globalAlpha = (player.invuln > 0 && Math.floor(player.invuln * 20) % 2) ? 0.4 : 1;
+  // aim indicator
+  ctx.rotate(player.aim);
+  ctx.shadowBlur = 10; ctx.strokeStyle = '#eaffff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(CONFIG.player.radius - 2, 0); ctx.lineTo(CONFIG.player.radius + 14, 0); ctx.stroke();
+  ctx.restore();
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+}
+function drawFocusGrade() {
+  if (focusVis < 0.02) return;
+  // desaturate the world using the 'saturation' blend with a gray source
+  ctx.save();
+  ctx.globalCompositeOperation = 'saturation';
+  ctx.globalAlpha = 0.62 * focusVis;
+  ctx.fillStyle = 'hsl(0,0%,50%)';
+  ctx.fillRect(0, 0, AW, AH);
+  ctx.restore();
+  // cool tint + a breathing bluish edge vignette so Focus is unmistakable
+  ctx.globalAlpha = 0.12 * focusVis;
+  ctx.fillStyle = CONFIG.palette.focusTint;
+  ctx.fillRect(0, 0, AW, AH);
+  const pulse = 0.5 + 0.5 * Math.sin(animT * 3);
+  const g = ctx.createRadialGradient(AW/2, AH/2, AH*0.30, AW/2, AH/2, AH*0.8);
+  g.addColorStop(0, 'rgba(60,120,255,0)');
+  g.addColorStop(1, 'rgba(60,120,255,' + (0.18 + 0.08 * pulse) * focusVis + ')');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, AW, AH);
+  ctx.globalAlpha = 1;
+}
+function drawTitle() {
+  drawBackground();
+  // drifting decorative bank lines
+  ctx.globalAlpha = 0.25; ctx.strokeStyle = CONFIG.palette.wallGlow; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  for (let i = 0; i < 5; i++) {
+    const p = (animT * 0.06 + i * 0.2) % 1;
+    const y = p * AH;
+    ctx.shadowBlur = 10; ctx.shadowColor = CONFIG.palette.wallGlow;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(AW, y + (i % 2 ? 120 : -120)); ctx.stroke();
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+
+  ctx.textAlign = 'center';
+  const glow = 24 + 10 * Math.sin(animT * 2);
+  ctx.shadowBlur = glow; ctx.shadowColor = CONFIG.palette.player;
+  ctx.fillStyle = '#eaffff'; ctx.font = 'bold 120px Consolas, monospace';
+  ctx.fillText('RICOCHET', AW / 2, AH * 0.34);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(180,220,255,0.85)'; ctx.font = '24px Consolas, monospace';
+  ctx.fillText('bank your shots · catch them back · read the angles in Focus', AW / 2, AH * 0.34 + 52);
+
+  // controls
+  ctx.fillStyle = 'rgba(160,200,240,0.7)'; ctx.font = '19px Consolas, monospace';
+  const cy = AH * 0.56;
+  ctx.fillText('WASD move    ·    MOUSE aim    ·    LEFT-CLICK fire', AW / 2, cy);
+  ctx.fillText('RIGHT-CLICK / SHIFT  hold Focus (slow-mo)    ·    SPACE  Recall (if unlocked)', AW / 2, cy + 30);
+  ctx.fillText('catch your own bullet to reload + score    ·    R restart    ·    M mute', AW / 2, cy + 60);
+
+  // start prompt (blinking)
+  ctx.globalAlpha = 0.5 + 0.5 * Math.sin(animT * 4);
+  ctx.fillStyle = CONFIG.palette.catch; ctx.font = 'bold 30px Consolas, monospace';
+  ctx.shadowBlur = 14; ctx.shadowColor = CONFIG.palette.catch;
+  ctx.fillText('CLICK  or  PRESS ANY KEY  to start', AW / 2, AH * 0.76);
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+
+  if (highScore > 0) {
+    ctx.fillStyle = 'rgba(180,220,255,0.6)'; ctx.font = '20px Consolas, monospace';
+    ctx.fillText('SESSION BEST  ' + highScore, AW / 2, AH * 0.83);
+  }
+  ctx.textAlign = 'left';
+  drawVignette();
+}
+function drawVignette() {
+  const g = ctx.createRadialGradient(AW/2, AH/2, AH*0.35, AW/2, AH/2, AH*0.85);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(0,0,0,' + (0.55 + 0.15 * focusVis) + ')');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, AW, AH);
+  if (player.flash > 0) { // red hit flash
+    ctx.globalAlpha = player.flash * 0.4; ctx.fillStyle = CONFIG.palette.danger;
+    ctx.fillRect(0, 0, AW, AH); ctx.globalAlpha = 1;
+  }
+}
+function drawTexts() {
+  ctx.textAlign = 'center'; ctx.font = 'bold 18px Consolas, monospace';
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i];
+    if (!t.active) continue;
+    ctx.globalAlpha = clamp(t.life / t.maxLife, 0, 1);
+    ctx.font = 'bold ' + t.size + 'px Consolas, monospace';
+    ctx.fillStyle = t.color; ctx.shadowBlur = 8; ctx.shadowColor = t.color;
+    ctx.fillText(t.str, t.x, t.y);
+  }
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0; ctx.textAlign = 'left';
+}
+function drawHUD() {
+  ctx.shadowBlur = 0;
+  // score + high score (top-right)
+  ctx.textAlign = 'right'; ctx.fillStyle = '#eaffff'; ctx.font = 'bold 28px Consolas, monospace';
+  ctx.fillText(String(score).padStart(6, '0'), AW - 40, 54);
+  ctx.fillStyle = 'rgba(150,190,230,0.6)'; ctx.font = '15px Consolas, monospace';
+  ctx.fillText('HI ' + String(highScore).padStart(6, '0'), AW - 40, 78);
+  // room (top-center)
+  ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(190,225,255,0.85)'; ctx.font = 'bold 20px Consolas, monospace';
+  ctx.fillText('ROOM ' + room + '   ·   enemies ' + countAlive(), AW / 2, 50);
+
+  // combo multiplier (top-center, below room) — grows + pulses with the chain
+  if (combo > 1) {
+    const mult = comboMult();
+    const pop = 1 + 0.12 * Math.sin(animT * 14);
+    const sz = (26 + Math.min(22, combo * 2)) * pop;
+    ctx.font = 'bold ' + sz.toFixed(0) + 'px Consolas, monospace';
+    ctx.fillStyle = mult >= CONFIG.combo.max ? '#ffab24' : CONFIG.palette.catch;
+    ctx.shadowBlur = 14; ctx.shadowColor = ctx.fillStyle;
+    ctx.fillText('x' + mult.toFixed(1) + '  ·  ' + combo + ' CHAIN', AW / 2, 96);
+    ctx.shadowBlur = 0;
+    // decay bar
+    const bw = 180, frac = clamp(comboTimer / CONFIG.combo.decay, 0, 1);
+    ctx.fillStyle = 'rgba(90,255,160,0.25)'; ctx.fillRect(AW / 2 - bw / 2, 108, bw, 5);
+    ctx.fillStyle = CONFIG.palette.catch; ctx.fillRect(AW / 2 - bw / 2, 108, bw * frac, 5);
+  }
+  ctx.textAlign = 'left';
+
+  // boss HP bar (top, wide) when a boss is present
+  const boss = getBoss();
+  if (boss) {
+    const bw = AW * 0.5, bh = 16, bx0 = (AW - bw) / 2, by0 = 128;
+    ctx.textAlign = 'center'; ctx.fillStyle = CONFIG.enemies.boss.color; ctx.font = 'bold 16px Consolas, monospace';
+    ctx.fillText('◆ BOSS ◆', AW / 2, by0 - 6); ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(50,10,20,0.8)'; ctx.fillRect(bx0, by0, bw, bh);
+    ctx.fillStyle = boss.hp / boss.maxHp <= CONFIG.enemies.boss.enrageAt ? '#ff2d4d' : '#ff6d84';
+    ctx.shadowBlur = 12; ctx.shadowColor = ctx.fillStyle;
+    ctx.fillRect(bx0, by0, bw * clamp(boss.hp / boss.maxHp, 0, 1), bh);
+    ctx.shadowBlur = 0;
+  }
+
+  // ammo pips (bottom-left)
+  const bx = 40, by = AH - 46, maxA = maxAmmo();
+  ctx.font = '13px Consolas, monospace';
+  if (reloadTimer > 0) {
+    ctx.fillStyle = CONFIG.palette.player;
+    ctx.fillText('RELOADING… ' + reloadTimer.toFixed(1) + 's', bx, by - 14);
+  } else {
+    ctx.fillStyle = 'rgba(180,220,255,0.7)'; ctx.fillText('AMMO  [R reload]', bx, by - 14);
+  }
+  for (let i = 0; i < maxA; i++) {
+    const filled = i < ammo;
+    ctx.beginPath(); ctx.arc(bx + 10 + i * 24, by + 4, 7.5, 0, Math.PI * 2);
+    if (filled) { ctx.fillStyle = CONFIG.palette.player; ctx.shadowBlur = 10; ctx.shadowColor = CONFIG.palette.player; ctx.fill(); }
+    else { ctx.shadowBlur = 0; ctx.strokeStyle = 'rgba(120,160,210,0.5)'; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+  ctx.shadowBlur = 0;
+
+  // focus meter (bottom-left, above ammo)
+  const fw = 210, fh = 12, fx = 40, fy = AH - 92, fmax = focusMax();
+  ctx.fillStyle = 'rgba(180,220,255,0.7)'; ctx.font = '13px Consolas, monospace';
+  ctx.fillText('FOCUS', fx, fy - 6);
+  ctx.fillStyle = 'rgba(30,45,80,0.7)'; ctx.fillRect(fx, fy, fw, fh);
+  const frac = focus.meter / fmax;
+  const canReengage = !(focus.depleted && focus.meter < CONFIG.focus.reEngage * fmax);
+  ctx.fillStyle = focus.active ? '#8fe0ff' : (canReengage ? '#4a86ff' : '#ff7a3a');
+  ctx.shadowBlur = focus.active ? 12 : 0; ctx.shadowColor = '#8fe0ff';
+  ctx.fillRect(fx, fy, fw * frac, fh);
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 1;
+  const mkx = fx + fw * CONFIG.focus.reEngage;
+  ctx.beginPath(); ctx.moveTo(mkx, fy - 2); ctx.lineTo(mkx, fy + fh + 2); ctx.stroke();
+
+  // hp bar (bottom-left, above focus)
+  const hw = 210, hh = 12, hx = 40, hy = AH - 138;
+  ctx.fillStyle = 'rgba(180,220,255,0.7)'; ctx.fillText('HP', hx, hy - 6);
+  ctx.fillStyle = 'rgba(60,20,30,0.7)'; ctx.fillRect(hx, hy, hw, hh);
+  ctx.fillStyle = player.hp > 40 ? '#5affa0' : CONFIG.palette.danger;
+  ctx.fillRect(hx, hy, hw * clamp(player.hp / CONFIG.player.hp, 0, 1), hh);
+  // lives (hearts to the right of the HP label)
+  ctx.shadowBlur = 8; ctx.shadowColor = CONFIG.palette.danger;
+  if (lives <= 6) {
+    for (let i = 0; i < lives; i++) heartIcon(hx + 44 + i * 22, hy - 9, 6, CONFIG.palette.danger);
+  } else {
+    heartIcon(hx + 44, hy - 9, 6, CONFIG.palette.danger);
+    ctx.shadowBlur = 0; ctx.fillStyle = CONFIG.palette.danger; ctx.font = 'bold 14px Consolas, monospace';
+    ctx.fillText('×' + lives, hx + 58, hy - 4);
+  }
+  ctx.shadowBlur = 0;
+
+  // recall indicator (above hp) — only when unlocked
+  if (up.recall) {
+    const ready = up.recallCd <= 0;
+    ctx.fillStyle = ready ? CONFIG.palette.catch : 'rgba(150,190,230,0.5)';
+    ctx.font = '14px Consolas, monospace';
+    ctx.fillText('RECALL [SPACE] ' + (ready ? 'READY' : up.recallCd.toFixed(1) + 's'), hx, hy - 22);
+  }
+
+  // help + active-mod lines (top-left)
+  ctx.fillStyle = 'rgba(150,190,230,0.55)'; ctx.font = '13px Consolas, monospace';
+  const muteTag = (CONFIG.audio.musicOn ? '' : ' [MUSIC OFF]') + (CONFIG.audio.sfxOn ? '' : ' [SFX OFF]');
+  ctx.fillText('WASD · aim · L-click fire · R-click/Shift FOCUS · SPACE recall · R reload · P pause · M music · N sfx'
+    + muteTag, 40, 40);
+  ctx.fillStyle = 'rgba(150,190,230,0.4)';
+  ctx.fillText('TURRETS shoot straight (walls block them). DEFLECTORS reflect your front-on shots. PRISMS split shots. Amber walls break, red walls eat bullets.', 40, 60);
+  const mods = [];
+  if (up.maxAmmoBonus)     mods.push('ammo+' + up.maxAmmoBonus);
+  if (up.pierce)           mods.push('pierce ' + up.pierce);
+  if (up.startCharge)      mods.push('start+' + up.startCharge);
+  if (up.chargeCapBonus)   mods.push('cap+' + up.chargeCapBonus);
+  if (up.previewBonus)     mods.push('preview+' + up.previewBonus);
+  if (up.catchRadiusBonus) mods.push('catch+');
+  if (up.focusMeterBonus)  mods.push('focus+');
+  if (mods.length) { ctx.fillStyle = 'rgba(120,210,180,0.6)'; ctx.fillText('mods: ' + mods.join('  ·  '), 40, 80); }
+}
+// rounded-rect path + word-wrap helpers (used by the upgrade screen)
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function wrapText(text, cx, y, maxW, lh) {
+  const words = text.split(' ');
+  let line = '';
+  for (let i = 0; i < words.length; i++) {
+    const test = line + words[i] + ' ';
+    if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line.trim(), cx, y); line = words[i] + ' '; y += lh; }
+    else line = test;
+  }
+  ctx.fillText(line.trim(), cx, y);
+}
+function cardRects() {
+  const w = 400, h = 300, gap = 44;
+  const x0 = (AW - (3 * w + 2 * gap)) / 2, y = AH * 0.34;
+  return [0, 1, 2].map(i => ({ x: x0 + i * (w + gap), y, w, h }));
+}
+function heartIcon(cx, cy, s, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(cx - s * 0.5, cy - s * 0.15, s * 0.5, 0, Math.PI * 2);
+  ctx.arc(cx + s * 0.5, cy - s * 0.15, s * 0.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(cx - s, cy - s * 0.02); ctx.lineTo(cx + s, cy - s * 0.02); ctx.lineTo(cx, cy + s);
+  ctx.closePath(); ctx.fill();
+}
+function drawOverlays() {
+  ctx.shadowBlur = 0;
+  if (gameState === 'paused') {
+    ctx.fillStyle = 'rgba(4,6,12,0.7)'; ctx.fillRect(0, 0, AW, AH);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#eaffff'; ctx.shadowBlur = 18; ctx.shadowColor = CONFIG.palette.player;
+    ctx.font = 'bold 84px Consolas, monospace';
+    ctx.fillText('PAUSED', AW / 2, AH * 0.42);
+    ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(210,235,255,0.9)'; ctx.font = '26px Consolas, monospace';
+    ctx.fillText('P  resume      ·      R  restart run', AW / 2, AH * 0.42 + 60);
+    ctx.textAlign = 'left';
+    return;
+  }
+  if (gameState === 'upgrade') {
+    ctx.fillStyle = 'rgba(4,6,12,0.82)'; ctx.fillRect(0, 0, AW, AH);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#eaffff'; ctx.font = 'bold 48px Consolas, monospace';
+    ctx.fillText('CHOOSE AN UPGRADE', AW / 2, AH * 0.24);
+    ctx.fillStyle = 'rgba(180,220,255,0.6)'; ctx.font = '18px Consolas, monospace';
+    ctx.fillText('click a card  ·  or press 1 / 2 / 3', AW / 2, AH * 0.24 + 34);
+    const rects = cardRects();
+    for (let i = 0; i < offer.length; i++) {
+      const r = rects[i], u = offer[i];
+      const hover = mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h;
+      ctx.fillStyle = hover ? 'rgba(40,72,124,0.95)' : 'rgba(20,32,58,0.92)';
+      ctx.strokeStyle = hover ? CONFIG.palette.catch : '#4a86ff';
+      ctx.lineWidth = hover ? 4 : 2; ctx.shadowBlur = hover ? 18 : 8; ctx.shadowColor = ctx.strokeStyle;
+      roundRect(r.x, r.y, r.w, r.h, 16); ctx.fill(); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#eaffff'; ctx.font = 'bold 26px Consolas, monospace';
+      ctx.fillText((i + 1) + '.  ' + u.name, r.x + r.w / 2, r.y + 70);
+      ctx.fillStyle = 'rgba(200,225,255,0.85)'; ctx.font = '19px Consolas, monospace';
+      wrapText(u.desc, r.x + r.w / 2, r.y + 128, r.w - 48, 28);
+    }
+    ctx.textAlign = 'left'; ctx.shadowBlur = 0;
+    return;
+  }
+  if (gameState === 'roomclear') {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = CONFIG.palette.catch; ctx.shadowBlur = 18; ctx.shadowColor = CONFIG.palette.catch;
+    ctx.font = 'bold 60px Consolas, monospace';
+    ctx.fillText('ROOM ' + room + ' CLEAR', AW / 2, AH * 0.44);
+    ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(200,230,255,0.85)'; ctx.font = '22px Consolas, monospace';
+    ctx.fillText('next room incoming…', AW / 2, AH * 0.44 + 44);
+    ctx.textAlign = 'left';
+  } else if (gameState === 'gameover') {
+    ctx.fillStyle = 'rgba(4,6,12,0.74)'; ctx.fillRect(0, 0, AW, AH);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = CONFIG.palette.danger; ctx.shadowBlur = 22; ctx.shadowColor = CONFIG.palette.danger;
+    ctx.font = 'bold 84px Consolas, monospace';
+    ctx.fillText('GAME OVER', AW / 2, AH * 0.40);
+    ctx.shadowBlur = 0; ctx.fillStyle = '#eaffff'; ctx.font = 'bold 32px Consolas, monospace';
+    ctx.fillText('SCORE ' + score + '   ·   REACHED ROOM ' + room, AW / 2, AH * 0.40 + 62);
+    ctx.fillStyle = (score >= highScore) ? CONFIG.palette.catch : 'rgba(180,220,255,0.75)';
+    ctx.font = '24px Consolas, monospace';
+    ctx.fillText((score >= highScore ? 'NEW BEST!  ' : 'BEST  ') + highScore, AW / 2, AH * 0.40 + 104);
+    ctx.fillStyle = 'rgba(210,235,255,0.9)'; ctx.font = '26px Consolas, monospace';
+    ctx.fillText('Press R to restart', AW / 2, AH * 0.40 + 156);
+    ctx.textAlign = 'left';
+  }
+  ctx.shadowBlur = 0;
+}
+
+function render() {
+  ctx.setTransform(viewScale * dpr, 0, 0, viewScale * dpr, 0, 0);
+  if (gameState === 'title') { drawTitle(); return; }
+  if (shake > 0.1 && gameState !== 'paused') {
+    ctx.translate((Math.random()*2-1)*shake / viewScale, (Math.random()*2-1)*shake / viewScale);
+  }
+  drawBackground();
+  drawWalls();
+  drawAimPreview();
+  drawEnemies();
+  drawEnemyBullets();
+  drawParticles();
+  drawBullets();
+  drawPlayer();
+  drawFocusGrade();   // desaturate/tint the world (not the HUD)
+  drawVignette();
+  drawTexts();
+  drawHUD();
+  drawOverlays();
+}
+
+/* ============================================================================
+ * SECTION 13 — GAME LOOP + RESET
+ * ==========================================================================*/
+function resetGame() {
+  player.x = AW * 0.5; player.y = AH * 0.72; player.vx = 0; player.vy = 0;
+  player.hp = CONFIG.player.hp; player.invuln = 0; player.flash = 0;
+  for (const b of bullets) b.active = false;
+  for (const p of parts) p.active = false;
+  for (const t of texts) t.active = false;
+  for (const e of enemies) e.active = false;
+  for (const eb of enemyBullets) eb.active = false;
+  score = 0; combo = 0; comboTimer = 0; lives = CONFIG.player.lives;
+  curMain = null; wasBoss = false;   // re-randomize the level-1 theme each run
+  focus.active = false; focus.regenTimer = 0;
+  shake = 0; fireTimer = 0; timeScale = 1; focusVis = 0; catchSlowTimer = 0; hitStopTimer = 0;
+  emptyTimer = 0; roomClearTimer = 0; reloadTimer = 0;
+  // reset upgrades for a fresh run
+  up.maxAmmoBonus = 0; up.pierce = 0; up.catchRadiusBonus = 0; up.startCharge = 0;
+  up.chargeCapBonus = 0; up.focusMeterBonus = 0; up.focusDrainMult = 1; up.previewBonus = 0;
+  up.recall = false; up.recallCd = 0; recallTimer = 0;
+  for (const k in takenOnce) delete takenOnce[k];
+  offer = [];
+  ammo = maxAmmo(); focus.meter = focusMax(); focus.depleted = false;
+  startRoom(1);   // builds room 1 and sets gameState = 'playing'
+}
+
+let last = 0;
+function loop(ts) {
+  if (!last) last = ts;
+  let rawDt = (ts - last) / 1000;
+  last = ts;
+  rawDt = Math.min(rawDt, 1 / 30);
+  animT += rawDt;
+
+  if (gameState === 'title') { titleTime += rawDt; render(); requestAnimationFrame(loop); return; }
+  if (gameState === 'paused') {
+    if (lowpass) lowpass.frequency.value = 130;   // music keeps playing, but heavily muffled
+    render(); requestAnimationFrame(loop); return;
+  }
+
+  updateFocus(rawDt);
+  updateAbilities(rawDt);
+
+  // resolve target timeScale: Focus slow-mo, catch slow, hit-stop
+  let targetTS = focus.active ? CONFIG.focus.timeScale : 1;
+  if (catchSlowTimer > 0) { targetTS = Math.min(targetTS, 0.28); catchSlowTimer -= rawDt; }
+  timeScale += (targetTS - timeScale) * (1 - Math.exp(-CONFIG.focus.easeRate * rawDt));
+  if (hitStopTimer > 0) { timeScale = 0.03; hitStopTimer -= rawDt; }
+
+  if (gameState === 'gameover' || gameState === 'upgrade') {
+    updateParticles(rawDt);          // world frozen; let particles finish
+    shake *= Math.exp(-CONFIG.fx.shakeDecay * rawDt);
+  } else {
+    update(rawDt * timeScale, rawDt);
+    if (gameState === 'playing') {
+      if (countAlive() === 0) triggerRoomClear();
+    } else if (gameState === 'roomclear') {
+      roomClearTimer -= rawDt;
+      if (roomClearTimer <= 0) openUpgrade();   // choose an upgrade, then next room
+    }
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+resize();
+gameState = 'title';   // start on the title screen; first input begins a run
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
